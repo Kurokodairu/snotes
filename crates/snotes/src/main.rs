@@ -5,6 +5,7 @@ mod engine;
 mod export;
 mod free;
 mod layout;
+mod library;
 #[cfg(test)]
 mod pipeline_tests;
 mod session;

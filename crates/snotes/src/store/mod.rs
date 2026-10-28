@@ -6,10 +6,15 @@
 
 mod fsio;
 mod ink;
+mod nav;
 mod page;
 
 #[allow(unused_imports)]
 pub use ink::{InkFile, Stroke, StrokeTool};
+#[allow(unused_imports)]
+pub use nav::{
+    clean_name, is_valid_id, ItemKind, LibraryFile, NotebookFile, SectionFile, TrashNote,
+};
 #[allow(unused_imports)]
 pub use page::{DeckRef, Object, ObjectKind, PageBody, PageFile, RowSpec};
 
