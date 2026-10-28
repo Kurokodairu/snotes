@@ -4,6 +4,7 @@
 mod engine;
 mod layout;
 mod rows;
+mod session;
 mod snap;
 mod store;
 
