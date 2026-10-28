@@ -5,6 +5,7 @@
 use crate::engine::ink::{draw_strokes, InkStroke};
 use crate::engine::pdf;
 use crate::layout::{DeckLayout, SLIDE_W};
+use crate::store::Object;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::path::Path;
@@ -29,8 +30,18 @@ pub struct Band {
 /// Cut the document into pages. Whole rows share a page; a row taller than a
 /// page is cut. Each page scales down just enough to fit its widest ink.
 pub fn plan_pages(layout: &DeckLayout, strokes: &[InkStroke]) -> Vec<Band> {
-    let boundaries = layout.boundaries();
-    let total = layout.total_height();
+    plan_bands(layout.total_height(), &layout.boundaries(), strokes, &[])
+}
+
+/// Pages for a document `total` high. Pages end at a boundary when one fits
+/// (so a row is not split) and otherwise at the page height. `boxes` are
+/// further content as (top, bottom, right edge), such as pasted images.
+pub fn plan_bands(
+    total: f64,
+    boundaries: &[f64],
+    strokes: &[InkStroke],
+    boxes: &[(f64, f64, f64)],
+) -> Vec<Band> {
     let mut bands = Vec::new();
     let mut y0 = 0.0;
     while y0 < total - 1e-9 {
@@ -43,7 +54,12 @@ pub fn plan_pages(layout: &DeckLayout, strokes: &[InkStroke]) -> Vec<Band> {
                 Some(best.map_or(b, |x| x.max(b)))
             })
             .unwrap_or(limit.min(total));
-        let right = rightmost_ink(strokes, y0, y1).max(PAGE_W);
+        let boxes_right = boxes
+            .iter()
+            .filter(|(top, bottom, _)| *bottom > y0 && *top < y1)
+            .map(|(_, _, right)| *right)
+            .fold(0.0, f64::max);
+        let right = rightmost_ink(strokes, y0, y1).max(boxes_right).max(PAGE_W);
         bands.push(Band {
             y0,
             y1,
@@ -67,28 +83,16 @@ fn rightmost_ink(strokes: &[InkStroke], y0: f64, y1: f64) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// Write the page to a PDF file.
+/// Write a deck page to a PDF file.
 pub fn export_pdf(
     pdf_bytes: &[u8],
     layout: &DeckLayout,
     strokes: &[InkStroke],
     dest: &Path,
 ) -> Result<(), String> {
-    let err = |e: cairo::Error| e.to_string();
     let bands = plan_pages(layout, strokes);
-    let surface =
-        cairo::PdfSurface::new(PAGE_W * UNITS_TO_PT, PAGE_H * UNITS_TO_PT, dest).map_err(err)?;
-    let cr = cairo::Context::new(&surface).map_err(err)?;
     let mut slides: HashMap<u32, cairo::ImageSurface> = HashMap::new();
-
-    for band in &bands {
-        cr.save().map_err(err)?;
-        let k = UNITS_TO_PT * band.scale;
-        cr.scale(k, k);
-        cr.translate(0.0, -band.y0);
-        cr.rectangle(0.0, band.y0, PAGE_W / band.scale, band.y1 - band.y0);
-        cr.clip();
-
+    write_pdf(&bands, strokes, dest, |cr, band| {
         for i in 0..layout.len() {
             if layout.bottom(i) <= band.y0 || layout.top(i) >= band.y1 {
                 continue;
@@ -107,14 +111,92 @@ pub fn export_pdf(
                 }
             };
             let (x, y, w, h) = layout.slide_rect(i);
-            cr.save().map_err(err)?;
-            cr.translate(x, y);
-            cr.scale(w / f64::from(image.width()), h / f64::from(image.height()));
-            cr.set_source_surface(image, 0.0, 0.0).map_err(err)?;
-            cr.paint().map_err(err)?;
-            cr.restore().map_err(err)?;
+            draw_image(cr, image, (x, y, w, h))?;
         }
+        Ok(())
+    })
+}
 
+/// A pasted image of a free page, ready to export.
+pub struct FreeImage {
+    pub object: Object,
+    pub png: Vec<u8>,
+}
+
+/// Write a free page to a PDF file: images, then ink, cut into A4 pages from
+/// the top.
+pub fn export_free_pdf(
+    images: &[FreeImage],
+    strokes: &[InkStroke],
+    dest: &Path,
+) -> Result<(), String> {
+    let boxes: Vec<(f64, f64, f64)> = images
+        .iter()
+        .map(|i| (i.object.y, i.object.y + i.object.h, i.object.x + i.object.w))
+        .collect();
+    let ink_bottom = strokes
+        .iter()
+        .flat_map(|s| s.points.iter().map(move |p| p[1] + s.width))
+        .fold(0.0, f64::max);
+    let total = boxes
+        .iter()
+        .map(|b| b.1)
+        .fold(ink_bottom, f64::max)
+        .max(1.0);
+    let bands = plan_bands(total, &[], strokes, &boxes);
+    let surfaces = images
+        .iter()
+        .map(|i| {
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&i.png))
+                .map_err(|e| format!("cannot read image {}: {e}", i.object.asset))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    write_pdf(&bands, strokes, dest, |cr, band| {
+        for (image, surface) in images.iter().zip(&surfaces) {
+            let o = &image.object;
+            if o.y + o.h > band.y0 && o.y < band.y1 {
+                draw_image(cr, surface, (o.x, o.y, o.w, o.h))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Paint `image` into the rectangle (x, y, w, h) of the current user space.
+fn draw_image(
+    cr: &cairo::Context,
+    image: &cairo::ImageSurface,
+    (x, y, w, h): (f64, f64, f64, f64),
+) -> Result<(), String> {
+    let err = |e: cairo::Error| e.to_string();
+    cr.save().map_err(err)?;
+    cr.translate(x, y);
+    cr.scale(w / f64::from(image.width()), h / f64::from(image.height()));
+    cr.set_source_surface(image, 0.0, 0.0).map_err(err)?;
+    cr.paint().map_err(err)?;
+    cr.restore().map_err(err)
+}
+
+/// One A4 landscape PDF page per band. `background` draws what lies under the
+/// ink (slides or images) in document units, already clipped to the band.
+fn write_pdf(
+    bands: &[Band],
+    strokes: &[InkStroke],
+    dest: &Path,
+    mut background: impl FnMut(&cairo::Context, &Band) -> Result<(), String>,
+) -> Result<(), String> {
+    let err = |e: cairo::Error| e.to_string();
+    let surface =
+        cairo::PdfSurface::new(PAGE_W * UNITS_TO_PT, PAGE_H * UNITS_TO_PT, dest).map_err(err)?;
+    let cr = cairo::Context::new(&surface).map_err(err)?;
+    for band in bands {
+        cr.save().map_err(err)?;
+        let k = UNITS_TO_PT * band.scale;
+        cr.scale(k, k);
+        cr.translate(0.0, -band.y0);
+        cr.rectangle(0.0, band.y0, PAGE_W / band.scale, band.y1 - band.y0);
+        cr.clip();
+        background(&cr, band)?;
         let in_band: Vec<InkStroke> = strokes
             .iter()
             .filter(|s| {
@@ -250,6 +332,85 @@ mod tests {
         export_pdf(&deck, &l, strokes, &dest).unwrap();
         let bytes = std::fs::read(dest).unwrap();
         (tmp, bytes, l)
+    }
+
+    fn red_png(w: i32, h: i32) -> Vec<u8> {
+        let img = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+        let cr = cairo::Context::new(&img).unwrap();
+        cr.set_source_rgb(1.0, 0.0, 0.0);
+        cr.paint().unwrap();
+        let mut out = Vec::new();
+        img.write_to_png(&mut out).unwrap();
+        out
+    }
+
+    fn free_image(x: f64, y: f64, w: f64, h: f64) -> FreeImage {
+        FreeImage {
+            object: Object {
+                id: "o1".into(),
+                kind: crate::store::ObjectKind::Image,
+                asset: "assets/a.png".into(),
+                x,
+                y,
+                w,
+                h,
+            },
+            png: red_png(w as i32, h as i32),
+        }
+    }
+
+    fn export_free(images: &[FreeImage], strokes: &[InkStroke]) -> (tempfile::TempDir, Vec<u8>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("free.pdf");
+        export_free_pdf(images, strokes, &dest).unwrap();
+        let bytes = std::fs::read(dest).unwrap();
+        (tmp, bytes)
+    }
+
+    #[test]
+    fn a_free_page_exports_its_images_and_ink() {
+        let ink = line((700.0, 100.0), (900.0, 100.0), 8.0);
+        let (_tmp, bytes) = export_free(&[free_image(20.0, 40.0, 200.0, 100.0)], &[ink]);
+        let at = render(&bytes, 0);
+        assert_eq!(at(0.75 * 120.0, 0.75 * 90.0), [255, 0, 0], "image");
+        assert_eq!(at(0.75 * 400.0, 0.75 * 90.0), [255, 255, 255], "blank");
+        let dark = at(0.75 * 800.0, 0.75 * 100.0);
+        assert!(dark.iter().all(|c| *c < 80), "ink: {dark:?}");
+    }
+
+    #[test]
+    fn a_free_page_is_cut_into_a4_pages_from_the_top() {
+        let image = free_image(20.0, 1500.0, 200.0, 100.0);
+        let (_tmp, bytes) = export_free(&[image], &[]);
+        let pages = pdf::page_aspects(&bytes).unwrap().len();
+        assert_eq!(pages, 3, "content reaches y = 1600");
+        // The image sits on the third page, 1500 - 2 * 794 units from its top.
+        let third = render(&bytes, 2);
+        let y = (1550.0 - 2.0 * PAGE_H) * 0.75;
+        assert_eq!(third(0.75 * 120.0, y), [255, 0, 0]);
+    }
+
+    #[test]
+    fn a_free_page_scales_for_a_wide_image() {
+        let image = free_image(1400.0, 100.0, 600.0, 100.0);
+        let (_tmp, bytes) = export_free(&[image], &[]);
+        let at = render(&bytes, 0);
+        let k = 0.75 * (PAGE_W / 2000.0);
+        assert_eq!(at(1700.0 * k, 150.0 * k), [255, 0, 0], "image kept, scaled");
+    }
+
+    #[test]
+    fn an_empty_free_page_still_exports_a_blank_page() {
+        let (_tmp, bytes) = export_free(&[], &[]);
+        assert_eq!(pdf::page_aspects(&bytes).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_broken_image_is_an_error_not_a_blank_export() {
+        let mut image = free_image(0.0, 0.0, 10.0, 10.0);
+        image.png = b"not a png".to_vec();
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(export_free_pdf(&[image], &[], &tmp.path().join("x.pdf")).is_err());
     }
 
     #[test]

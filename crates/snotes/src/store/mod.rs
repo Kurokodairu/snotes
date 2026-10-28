@@ -89,6 +89,22 @@ impl PageDir {
         self.root.join("ink").join("free.json")
     }
 
+    /// Write an asset (a pasted image) at `rel`, a path inside the page folder.
+    pub fn save_asset(&self, rel: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        let rel = Path::new(rel);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(StoreError::Invalid(format!(
+                "asset path {} leaves the page folder",
+                rel.display()
+            )));
+        }
+        fsio::write_bytes_atomic(&self.root.join(rel), bytes)
+    }
+
     pub fn load_page(&self) -> Result<PageFile, StoreError> {
         let page = page::load(&self.page_json())?;
         page.validate()?;

@@ -25,3 +25,20 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Sto
     fs::rename(&tmp, path)?;
     Ok(())
 }
+
+/// Write raw bytes (an asset) the same way: temp file, fsync, rename.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| StoreError::Invalid("path has no file name".into()))?
+        .to_string_lossy();
+    let tmp = dir.join(format!(".{name}.snotes-tmp"));
+    let mut file = File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)?;
+    Ok(())
+}

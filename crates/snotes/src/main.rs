@@ -3,6 +3,7 @@
 
 mod engine;
 mod export;
+mod free;
 mod layout;
 #[cfg(test)]
 mod pipeline_tests;
@@ -35,6 +36,22 @@ fn main() -> gtk4::glib::ExitCode {
             .default_height(700)
             .child(&layout)
             .build();
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(glib::clone!(
+            #[weak]
+            canvas,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, modifiers| {
+                let ctrl = modifiers.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+                if ctrl && matches!(key, gtk4::gdk::Key::v | gtk4::gdk::Key::V) {
+                    canvas.paste_image();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            }
+        ));
+        window.add_controller(keys);
         window.connect_close_request(glib::clone!(
             #[weak]
             canvas,

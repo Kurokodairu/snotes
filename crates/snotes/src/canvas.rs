@@ -3,15 +3,55 @@
 
 use crate::engine::pdf;
 use crate::engine::{PenSample, PenTool, Rgba, Tool, Update};
+use crate::free::{FreeSavePlan, FreeSession};
 use crate::layout::SLIDE_W;
-use crate::session::Session;
+use crate::session::{SavePlan, Session};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, gio, glib, graphene, gsk, Native};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+mod free;
+
 type StatusHandler = Box<dyn Fn(&str)>;
+
+/// A page that has been loaded, whichever kind it is.
+enum Opened {
+    Deck(Session),
+    Free(FreeSession),
+}
+
+/// What a save has to write, for either kind of page.
+enum Plan {
+    Deck(SavePlan),
+    Free(FreeSavePlan),
+}
+
+impl Plan {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Deck(p) => p.is_empty(),
+            Self::Free(p) => p.is_empty(),
+        }
+    }
+
+    fn run(&self) -> Result<(), String> {
+        match self {
+            Self::Deck(p) => p.run(),
+            Self::Free(p) => p.run(),
+        }
+    }
+}
+
+impl Clone for Plan {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Deck(p) => Self::Deck(p.clone()),
+            Self::Free(p) => Self::Free(p.clone()),
+        }
+    }
+}
 
 /// Autosave this long after the last change.
 const SAVE_DELAY: Duration = Duration::from_millis(1500);
@@ -77,23 +117,41 @@ impl Canvas {
             n += 1;
         }
         self.status("Importing…");
-        self.start_session(move || Session::import(&pdf_path, &dir));
+        self.start_session(move || Session::import(&pdf_path, &dir).map(Opened::Deck));
     }
 
     /// Open an existing page folder.
     pub fn open_page(&self, dir: PathBuf) {
         self.status("Opening…");
-        self.start_session(move || Session::open(&dir));
+        self.start_session(move || open_any(&dir));
+    }
+
+    /// Create an empty free page (for exercises) and open it.
+    pub fn new_exercise_page(&self) {
+        let date = glib::DateTime::now_local()
+            .ok()
+            .and_then(|d| d.format("%Y-%m-%d").ok())
+            .map_or_else(String::new, |d| d.to_string());
+        let section = Self::root().join("Inbox").join("Exercises");
+        let mut dir = section.join(format!("{date}-exercise"));
+        let mut n = 2;
+        while dir.exists() {
+            dir = section.join(format!("{date}-exercise-{n}"));
+            n += 1;
+        }
+        self.status("Creating page…");
+        self.start_session(move || FreeSession::create(&dir).map(Opened::Free));
     }
 
     /// Run the slow part (reading and parsing the PDF) off the main thread.
-    fn start_session(&self, load: impl FnOnce() -> Result<Session, String> + Send + 'static) {
+    fn start_session(&self, load: impl FnOnce() -> Result<Opened, String> + Send + 'static) {
         let obj = self.downgrade();
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(load).await;
             let Some(obj) = obj.upgrade() else { return };
             match result {
-                Ok(Ok(session)) => obj.open_session(session),
+                Ok(Ok(Opened::Deck(session))) => obj.open_session(session),
+                Ok(Ok(Opened::Free(session))) => obj.open_free(session),
                 Ok(Err(e)) => obj.status(&format!("Could not open page: {e}")),
                 Err(_) => obj.status("Could not open page: internal error"),
             }
@@ -126,6 +184,8 @@ impl Canvas {
         imp.generation.set(imp.generation.get() + 1);
         imp.active_row.set(None);
         imp.dirty.set(false);
+        *imp.free.borrow_mut() = None;
+        imp.image_textures.borrow_mut().clear();
         *imp.session.borrow_mut() = Some(session);
         self.apply(update);
         self.status(&format!("{name} — saved"));
@@ -208,9 +268,7 @@ impl Canvas {
             }
             match result {
                 Ok(Ok(())) => {
-                    if let Some(s) = imp.session.borrow_mut().as_mut() {
-                        s.mark_saved(&plan);
-                    }
+                    obj.mark_saved(&plan);
                     if imp.dirty.get() {
                         obj.mark_dirty();
                     } else {
@@ -226,59 +284,81 @@ impl Canvas {
         });
     }
 
+    /// Folder name of the open page, whichever kind it is.
+    fn page_name(&self) -> Option<String> {
+        let imp = self.imp();
+        let path = if let Some(s) = imp.session.borrow().as_ref() {
+            s.path().to_path_buf()
+        } else {
+            imp.free.borrow().as_ref()?.path().to_path_buf()
+        };
+        Some(path.file_name()?.to_string_lossy().into_owned())
+    }
+
     fn status_saved(&self) {
-        let name = self
-            .imp()
-            .session
-            .borrow()
-            .as_ref()
-            .and_then(|s| {
-                s.path()
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-            })
-            .unwrap_or_default();
+        let name = self.page_name().unwrap_or_default();
         self.status(&format!("{name} — saved"));
     }
 
-    fn plan_save(&self) -> Option<crate::session::SavePlan> {
+    fn has_page(&self) -> bool {
         let imp = self.imp();
-        let session = imp.session.borrow();
-        let session = session.as_ref()?;
+        imp.session.borrow().is_some() || imp.free.borrow().is_some()
+    }
+
+    fn plan_save(&self) -> Option<Plan> {
+        let imp = self.imp();
         let (strokes, skipped) = imp.engine.borrow().export_strokes();
         if skipped > 0 {
             eprintln!("{skipped} strokes cannot be saved yet (text, images, other shapes)");
         }
-        Some(session.plan_save(&strokes))
+        if let Some(session) = imp.session.borrow().as_ref() {
+            return Some(Plan::Deck(session.plan_save(&strokes)));
+        }
+        let free = imp.free.borrow();
+        Some(Plan::Free(free.as_ref()?.plan_save(&strokes)))
+    }
+
+    /// Record that `plan` reached the disk.
+    fn mark_saved(&self, plan: &Plan) {
+        let imp = self.imp();
+        match plan {
+            Plan::Deck(p) => {
+                if let Some(s) = imp.session.borrow_mut().as_mut() {
+                    s.mark_saved(p);
+                }
+            }
+            Plan::Free(p) => {
+                if let Some(s) = imp.free.borrow_mut().as_mut() {
+                    s.mark_saved(p);
+                }
+            }
+        }
     }
 
     /// Name to offer when exporting the open page.
     pub fn export_name(&self) -> Option<String> {
-        let session = self.imp().session.borrow();
-        let name = session.as_ref()?.path().file_name()?.to_string_lossy();
-        Some(format!("{name}.pdf"))
+        Some(format!("{}.pdf", self.page_name()?))
     }
 
     /// Export the open page to a PDF file, off the main thread.
     pub fn export_pdf(&self, dest: PathBuf) {
         let imp = self.imp();
-        let (pdf_bytes, layout) = {
-            let session = imp.session.borrow();
-            let Some(session) = session.as_ref() else {
+        let (strokes, _) = imp.engine.borrow().export_strokes();
+        let job: Box<dyn FnOnce() -> Result<(), String> + Send> =
+            if let Some(session) = imp.session.borrow().as_ref() {
+                let (pdf_bytes, layout) = (session.pdf(), session.layout.clone());
+                let target = dest.clone();
+                Box::new(move || crate::export::export_pdf(&pdf_bytes, &layout, &strokes, &target))
+            } else if let Some(job) = self.free_export_job(strokes, dest.clone()) {
+                job
+            } else {
                 self.status("Nothing to export: open a page first");
                 return;
             };
-            (session.pdf(), session.layout.clone())
-        };
-        let (strokes, _) = imp.engine.borrow().export_strokes();
         self.status("Exporting…");
         let obj = self.downgrade();
         glib::spawn_future_local(async move {
-            let target = dest.clone();
-            let result = gio::spawn_blocking(move || {
-                crate::export::export_pdf(&pdf_bytes, &layout, &strokes, &target)
-            })
-            .await;
+            let result = gio::spawn_blocking(job).await;
             let Some(obj) = obj.upgrade() else { return };
             match result {
                 Ok(Ok(())) => obj.status(&format!("Exported {}", dest.display())),
@@ -300,9 +380,7 @@ impl Canvas {
         }
         match plan.run() {
             Ok(()) => {
-                if let Some(s) = imp.session.borrow_mut().as_mut() {
-                    s.mark_saved(&plan);
-                }
+                self.mark_saved(&plan);
                 imp.dirty.set(false);
             }
             Err(e) => self.status(&format!("Save failed: {e}")),
@@ -346,7 +424,8 @@ impl Canvas {
         let update = imp.engine.borrow_mut().redo(Instant::now());
         self.apply(update);
         self.follow_anchors();
-        while imp.engine.borrow().can_redo() {
+        // Only a deck page has row shifts to redo along with an edit.
+        while imp.session.borrow().is_some() && imp.engine.borrow().can_redo() {
             let update = imp.engine.borrow_mut().redo(Instant::now());
             self.apply(update);
             if !self.follow_anchors() {
@@ -378,7 +457,7 @@ impl Canvas {
         if update.redraw {
             self.queue_draw();
         }
-        if update.modified && self.imp().session.borrow().is_some() {
+        if update.modified && self.has_page() {
             self.mark_dirty();
         }
     }
@@ -424,6 +503,14 @@ mod imp {
         pub(super) drag_last: Cell<(f64, f64)>,
         pub(super) zoom_last: Cell<f64>,
         pub(super) session: RefCell<Option<Session>>,
+        /// The open page when it is a free page (at most one of the two is set).
+        pub(super) free: RefCell<Option<FreeSession>>,
+        /// Decoded images of a free page, by asset path.
+        pub(super) image_textures: RefCell<HashMap<String, gdk::Texture>>,
+        /// Dragging moves pasted images instead of drawing.
+        pub(super) move_mode: Cell<bool>,
+        /// The image being dragged: its id and the last pointer position (page units).
+        pub(super) drag: RefCell<Option<(String, f64, f64)>>,
         /// Rendered slides by slide number, with the scale they were rendered at.
         pub(super) slides: RefCell<HashMap<u32, (gdk::Texture, f64)>>,
         /// Highest scale requested per slide, so each is rendered once.
@@ -556,6 +643,10 @@ mod imp {
                 &rect(0.0, 0.0, w, h),
             );
 
+            if self.free.borrow().is_some() {
+                self.draw_free(snapshot, w, h);
+                return;
+            }
             let session = self.session.borrow();
             let Some(session) = session.as_ref() else {
                 let sheet = rect(-ox, -oy, w + ox, h + oy);
@@ -721,6 +812,14 @@ mod imp {
                 return glib::Propagation::Proceed;
             };
 
+            if self.move_mode.get() && self.free.borrow().is_some() {
+                if let Some((sample, _)) = samples.last() {
+                    self.obj().drag_image(state, sample.x, sample.y);
+                }
+                self.pen_state.set(state);
+                return glib::Propagation::Stop;
+            }
+
             let mut update = Update::default();
             {
                 let mut engine = self.engine.borrow_mut();
@@ -819,4 +918,15 @@ fn slide_scale(wanted: f64) -> f64 {
         .into_iter()
         .find(|s| *s >= wanted)
         .unwrap_or(SLIDE_SCALES[SLIDE_SCALES.len() - 1])
+}
+
+/// Open a page folder, whichever kind it holds.
+fn open_any(dir: &std::path::Path) -> Result<Opened, String> {
+    let page = crate::store::PageDir::new(dir)
+        .load_page()
+        .map_err(|e| e.to_string())?;
+    match page.body {
+        crate::store::PageBody::Deck { .. } => Session::open(dir).map(Opened::Deck),
+        crate::store::PageBody::Free { .. } => FreeSession::open(dir).map(Opened::Free),
+    }
 }

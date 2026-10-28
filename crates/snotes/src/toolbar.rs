@@ -154,7 +154,28 @@ pub fn build(canvas: &Canvas) -> gtk4::Widget {
         canvas,
         move |b| choose_export(b, canvas.clone())
     ));
+    let exercise = gtk4::Button::with_label("New exercise");
+    exercise.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |_| canvas.new_exercise_page()
+    ));
+    let paste = gtk4::Button::with_label("Paste image");
+    paste.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |_| canvas.paste_image()
+    ));
+    let move_image = gtk4::ToggleButton::with_label("Move image");
+    move_image.connect_toggled(glib::clone!(
+        #[weak]
+        canvas,
+        move |b| canvas.set_move_mode(b.is_active())
+    ));
     bar.append(&import);
+    bar.append(&exercise);
+    bar.append(&paste);
+    bar.append(&move_image);
     bar.append(&open);
     bar.append(&export);
 

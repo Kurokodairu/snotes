@@ -1,0 +1,424 @@
+//! An open free page (exercises): pasted images placed anywhere, ink in page
+//! coordinates, nothing left of x = 0. No GTK; the canvas feeds it strokes and
+//! runs the save plans on a worker.
+
+use crate::engine::ink::{InkStroke, InkTool};
+use crate::layout::SLIDE_W;
+use crate::store::{
+    InkFile, Object, ObjectKind, PageBody, PageDir, PageFile, Stroke, StrokeTool, SCHEMA,
+};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Pasted images are scaled down to at most this width (like a slide).
+const MAX_IMAGE_W: f64 = SLIDE_W;
+
+pub struct FreeSession {
+    dir: PageDir,
+    objects: Vec<Object>,
+    saved_objects: Vec<Object>,
+    saved_ink: Option<InkFile>,
+    /// Asset files not on disk yet: path inside the page folder, bytes.
+    pending_assets: Vec<(String, Arc<Vec<u8>>)>,
+    next_id: u32,
+}
+
+/// Everything a save has to write, detached so it can run on a worker.
+#[derive(Debug, Clone)]
+pub struct FreeSavePlan {
+    dir: PageDir,
+    assets: Vec<(String, Arc<Vec<u8>>)>,
+    page: Option<PageFile>,
+    ink: Option<InkFile>,
+}
+
+impl FreeSavePlan {
+    pub fn is_empty(&self) -> bool {
+        self.assets.is_empty() && self.page.is_none() && self.ink.is_none()
+    }
+
+    /// Assets first, then ink, `page.json` last: a crash in between leaves a
+    /// page that still opens.
+    pub fn run(&self) -> Result<(), String> {
+        for (rel, bytes) in &self.assets {
+            self.dir.save_asset(rel, bytes).map_err(|e| e.to_string())?;
+        }
+        if let Some(ink) = &self.ink {
+            self.dir.save_free_ink(ink).map_err(|e| e.to_string())?;
+        }
+        if let Some(page) = &self.page {
+            self.dir.save_page(page).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl FreeSession {
+    /// Create an empty free page in `page_dir`.
+    pub fn create(page_dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(page_dir).map_err(|e| e.to_string())?;
+        PageDir::new(page_dir)
+            .save_page(&PageFile::new_free())
+            .map_err(|e| e.to_string())?;
+        Self::open(page_dir)
+    }
+
+    pub fn open(page_dir: &Path) -> Result<Self, String> {
+        let dir = PageDir::new(page_dir);
+        let page = dir.load_page().map_err(|e| e.to_string())?;
+        let PageBody::Free { objects } = page.body else {
+            return Err("this is not a free page".into());
+        };
+        let next_id = objects
+            .iter()
+            .filter_map(|o| o.id.strip_prefix('o')?.parse::<u32>().ok())
+            .max()
+            .map_or(1, |n| n + 1);
+        Ok(Self {
+            dir,
+            saved_objects: objects.clone(),
+            objects,
+            saved_ink: None,
+            pending_assets: Vec::new(),
+            next_id,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn objects(&self) -> &[Object] {
+        &self.objects
+    }
+
+    /// Where an object's image lives, or its bytes if it is not saved yet.
+    pub fn asset_path(&self, object: &Object) -> PathBuf {
+        self.dir.path().join(&object.asset)
+    }
+
+    pub fn pending_asset(&self, object: &Object) -> Option<Arc<Vec<u8>>> {
+        self.pending_assets
+            .iter()
+            .find(|(rel, _)| *rel == object.asset)
+            .map(|(_, bytes)| Arc::clone(bytes))
+    }
+
+    pub fn load_strokes(&mut self) -> Result<Vec<InkStroke>, String> {
+        let file = self.dir.load_free_ink().map_err(|e| e.to_string())?;
+        let strokes = file.strokes.iter().map(from_store).collect();
+        self.saved_ink = Some(file);
+        Ok(strokes)
+    }
+
+    /// Place a PNG of `px_w` x `px_h` pixels with its top-left at (x, y),
+    /// scaled down to at most a slide's width. The same image pasted twice is
+    /// stored once. Returns the new object's id.
+    pub fn add_image(
+        &mut self,
+        png: &[u8],
+        px_w: u32,
+        px_h: u32,
+        x: f64,
+        y: f64,
+    ) -> Result<String, String> {
+        if px_w == 0 || px_h == 0 {
+            return Err("the image has no size".into());
+        }
+        let w = f64::from(px_w).min(MAX_IMAGE_W);
+        let h = w * f64::from(px_h) / f64::from(px_w);
+        let asset = format!("assets/{}.png", &sha256_hex(png)[..16]);
+        let on_disk = self.dir.path().join(&asset).exists();
+        let known = self.pending_assets.iter().any(|(rel, _)| *rel == asset)
+            || self.objects.iter().any(|o| o.asset == asset);
+        if !on_disk && !known {
+            self.pending_assets
+                .push((asset.clone(), Arc::new(png.to_vec())));
+        }
+        let id = format!("o{}", self.next_id);
+        self.next_id += 1;
+        self.objects.push(Object {
+            id: id.clone(),
+            kind: ObjectKind::Image,
+            asset,
+            x: x.max(0.0),
+            y: y.max(0.0),
+            w,
+            h,
+        });
+        Ok(id)
+    }
+
+    /// The topmost object under page point (x, y).
+    pub fn object_at(&self, x: f64, y: f64) -> Option<&Object> {
+        self.objects
+            .iter()
+            .rev()
+            .find(|o| x >= o.x && x <= o.x + o.w && y >= o.y && y <= o.y + o.h)
+    }
+
+    /// Move an object; it cannot cross the left edge.
+    pub fn move_object(&mut self, id: &str, dx: f64, dy: f64) {
+        if let Some(o) = self.objects.iter_mut().find(|o| o.id == id) {
+            o.x = (o.x + dx).max(0.0);
+            o.y = (o.y + dy).max(0.0);
+        }
+    }
+
+    /// Bring an object to the top of the draw order.
+    pub fn raise(&mut self, id: &str) {
+        if let Some(i) = self.objects.iter().position(|o| o.id == id) {
+            let o = self.objects.remove(i);
+            self.objects.push(o);
+        }
+    }
+
+    pub fn plan_save(&self, strokes: &[InkStroke]) -> FreeSavePlan {
+        let file = InkFile {
+            schema: SCHEMA,
+            strokes: strokes.iter().map(to_store).collect(),
+        };
+        let unchanged = match &self.saved_ink {
+            Some(saved) => *saved == file,
+            None => file.strokes.is_empty(),
+        };
+        let page = (self.objects != self.saved_objects).then(|| PageFile {
+            schema: SCHEMA,
+            body: PageBody::Free {
+                objects: self.objects.clone(),
+            },
+        });
+        FreeSavePlan {
+            dir: self.dir.clone(),
+            assets: self.pending_assets.clone(),
+            page,
+            ink: (!unchanged).then_some(file),
+        }
+    }
+
+    /// Record that `plan` reached the disk.
+    pub fn mark_saved(&mut self, plan: &FreeSavePlan) {
+        self.pending_assets
+            .retain(|(rel, _)| !plan.assets.iter().any(|(done, _)| done == rel));
+        if let Some(PageFile {
+            body: PageBody::Free { objects },
+            ..
+        }) = &plan.page
+        {
+            self.saved_objects = objects.clone();
+        }
+        if let Some(ink) = &plan.ink {
+            self.saved_ink = Some(ink.clone());
+        }
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn to_store(s: &InkStroke) -> Stroke {
+    Stroke {
+        tool: match s.tool {
+            InkTool::Pen => StrokeTool::Pen,
+            InkTool::Highlighter => StrokeTool::Highlighter,
+        },
+        colour: s.colour,
+        width: round3(s.width),
+        // rnote's elements carry no timestamps yet, so `t` is 0 for now.
+        points: s
+            .points
+            .iter()
+            .map(|p| [round3(p[0]), round3(p[1]), round3(p[2]), 0.0])
+            .collect(),
+    }
+}
+
+fn from_store(s: &Stroke) -> InkStroke {
+    InkStroke {
+        tool: match s.tool {
+            StrokeTool::Pen => InkTool::Pen,
+            StrokeTool::Highlighter => InkTool::Highlighter,
+        },
+        colour: s.colour,
+        width: s.width,
+        points: s.points.iter().map(|p| [p[0], p[1], p[2]]).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const PNG: &[u8] = b"\x89PNG fake image one";
+    const PNG2: &[u8] = b"\x89PNG fake image two";
+
+    fn page() -> (tempfile::TempDir, FreeSession) {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = FreeSession::create(&tmp.path().join("exercise-1")).unwrap();
+        (tmp, session)
+    }
+
+    fn save(s: &mut FreeSession, strokes: &[InkStroke]) -> FreeSavePlan {
+        let plan = s.plan_save(strokes);
+        plan.run().unwrap();
+        s.mark_saved(&plan);
+        plan
+    }
+
+    fn stroke(x: f64, y: f64) -> InkStroke {
+        InkStroke {
+            tool: InkTool::Pen,
+            colour: [0.0, 0.0, 0.0, 1.0],
+            width: 2.0,
+            points: vec![[x, y, 0.5], [x + 10.0, y + 4.0, 0.7]],
+        }
+    }
+
+    #[test]
+    fn a_new_free_page_is_empty_and_reopens() {
+        let (tmp, session) = page();
+        assert!(session.objects().is_empty());
+        assert!(FreeSession::open(&tmp.path().join("exercise-1")).is_ok());
+    }
+
+    #[test]
+    fn a_deck_page_is_not_a_free_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("p");
+        let page = PageFile::new_deck(crate::store::DeckRef {
+            file: "slides.pdf".into(),
+            sha256: "x".into(),
+            pages: 1,
+        });
+        PageDir::new(&dir).save_page(&page).unwrap();
+        assert!(FreeSession::open(&dir).is_err());
+    }
+
+    #[test]
+    fn pasted_image_is_scaled_to_slide_width_keeping_its_aspect() {
+        let (_tmp, mut s) = page();
+        s.add_image(PNG, 1040, 520, 30.0, 40.0).unwrap();
+        let o = &s.objects()[0];
+        assert_eq!((o.x, o.y), (30.0, 40.0));
+        assert_eq!(o.w, SLIDE_W);
+        assert_eq!(o.h, SLIDE_W / 2.0);
+        // A small image keeps its size.
+        s.add_image(PNG2, 200, 100, 0.0, 0.0).unwrap();
+        assert_eq!((s.objects()[1].w, s.objects()[1].h), (200.0, 100.0));
+    }
+
+    #[test]
+    fn images_cannot_be_placed_or_moved_left_of_the_edge() {
+        let (_tmp, mut s) = page();
+        let id = s.add_image(PNG, 300, 200, -50.0, 10.0).unwrap();
+        assert_eq!(s.objects()[0].x, 0.0);
+        s.move_object(&id, 80.0, 5.0);
+        s.move_object(&id, -500.0, 0.0);
+        assert_eq!((s.objects()[0].x, s.objects()[0].y), (0.0, 15.0));
+    }
+
+    #[test]
+    fn ids_are_unique_and_continue_after_reopen() {
+        let (tmp, mut s) = page();
+        let a = s.add_image(PNG, 100, 100, 0.0, 0.0).unwrap();
+        let b = s.add_image(PNG2, 100, 100, 0.0, 0.0).unwrap();
+        assert_ne!(a, b);
+        save(&mut s, &[]);
+        let mut again = FreeSession::open(&tmp.path().join("exercise-1")).unwrap();
+        let c = again.add_image(PNG, 100, 100, 0.0, 0.0).unwrap();
+        assert!(c != a && c != b);
+    }
+
+    #[test]
+    fn save_writes_assets_ink_and_layout_and_reopen_restores_them() {
+        let (tmp, mut s) = page();
+        s.add_image(PNG, 300, 200, 20.0, 40.0).unwrap();
+        let plan = save(&mut s, &[stroke(600.0, 100.0)]);
+        assert!(!plan.is_empty());
+
+        let dir = tmp.path().join("exercise-1");
+        let asset = s.asset_path(&s.objects()[0]);
+        assert_eq!(fs::read(&asset).unwrap(), PNG);
+        assert!(asset.starts_with(dir.join("assets")));
+
+        let mut again = FreeSession::open(&dir).unwrap();
+        assert_eq!(again.objects(), s.objects());
+        let strokes = again.load_strokes().unwrap();
+        assert_eq!(strokes, vec![stroke(600.0, 100.0)]);
+    }
+
+    #[test]
+    fn the_same_image_pasted_twice_is_stored_once() {
+        let (tmp, mut s) = page();
+        s.add_image(PNG, 300, 200, 0.0, 0.0).unwrap();
+        s.add_image(PNG, 300, 200, 50.0, 300.0).unwrap();
+        save(&mut s, &[]);
+        let files = fs::read_dir(tmp.path().join("exercise-1/assets"))
+            .unwrap()
+            .count();
+        assert_eq!(files, 1);
+        assert_eq!(s.objects().len(), 2);
+        assert_eq!(s.objects()[0].asset, s.objects()[1].asset);
+        // And again after a save: still no second copy.
+        s.add_image(PNG, 300, 200, 90.0, 600.0).unwrap();
+        assert!(s.plan_save(&[]).assets.is_empty());
+    }
+
+    #[test]
+    fn saving_twice_without_changes_writes_nothing() {
+        let (_tmp, mut s) = page();
+        s.add_image(PNG, 300, 200, 0.0, 0.0).unwrap();
+        save(&mut s, &[stroke(10.0, 10.0)]);
+        assert!(s.plan_save(&[stroke(10.0, 10.0)]).is_empty());
+    }
+
+    #[test]
+    fn moving_an_image_rewrites_page_json_only() {
+        let (_tmp, mut s) = page();
+        let id = s.add_image(PNG, 300, 200, 0.0, 0.0).unwrap();
+        save(&mut s, &[stroke(10.0, 10.0)]);
+        s.move_object(&id, 40.0, 60.0);
+        let plan = s.plan_save(&[stroke(10.0, 10.0)]);
+        assert!(plan.page.is_some());
+        assert!(plan.ink.is_none() && plan.assets.is_empty());
+    }
+
+    #[test]
+    fn the_topmost_image_wins_a_click_and_raise_reorders() {
+        let (_tmp, mut s) = page();
+        let below = s.add_image(PNG, 200, 200, 0.0, 0.0).unwrap();
+        let above = s.add_image(PNG2, 200, 200, 100.0, 100.0).unwrap();
+        assert_eq!(s.object_at(150.0, 150.0).unwrap().id, above);
+        assert_eq!(s.object_at(50.0, 50.0).unwrap().id, below);
+        assert!(s.object_at(500.0, 500.0).is_none());
+        s.raise(&below);
+        assert_eq!(s.object_at(150.0, 150.0).unwrap().id, below);
+    }
+
+    #[test]
+    fn an_unsaved_image_is_available_from_memory() {
+        let (_tmp, mut s) = page();
+        s.add_image(PNG, 100, 100, 0.0, 0.0).unwrap();
+        let o = s.objects()[0].clone();
+        assert_eq!(s.pending_asset(&o).unwrap().as_slice(), PNG);
+        save(&mut s, &[]);
+        assert!(s.pending_asset(&o).is_none());
+    }
+
+    #[test]
+    fn an_asset_path_cannot_escape_the_page_folder() {
+        let (_tmp, s) = page();
+        assert!(s.dir.save_asset("../evil.png", b"x").is_err());
+        assert!(s.dir.save_asset("/tmp/evil.png", b"x").is_err());
+    }
+}
