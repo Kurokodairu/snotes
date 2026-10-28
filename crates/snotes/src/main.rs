@@ -3,7 +3,8 @@
 
 mod engine;
 mod layout;
-mod rows;
+#[cfg(test)]
+mod pipeline_tests;
 mod session;
 mod snap;
 mod store;
@@ -15,9 +16,8 @@ mod toolbar;
 
 #[cfg(feature = "gui")]
 fn main() -> gtk4::glib::ExitCode {
+    use gtk4::glib;
     use gtk4::prelude::*;
-    use gtk4::{gdk, glib};
-    use rows::GrowthStep;
 
     let app = gtk4::Application::builder()
         .application_id("dev.snotes.Spike")
@@ -34,29 +34,32 @@ fn main() -> gtk4::glib::ExitCode {
             .default_height(700)
             .child(&layout)
             .build();
-        let keys = gtk4::EventControllerKey::new();
-        keys.connect_key_pressed(glib::clone!(
+        window.connect_close_request(glib::clone!(
             #[weak]
             canvas,
             #[upgrade_or]
             glib::Propagation::Proceed,
-            move |_, key, _, _| {
-                let step = match key {
-                    gdk::Key::_0 => GrowthStep::Off,
-                    gdk::Key::_1 => GrowthStep::Fixed(150.0),
-                    gdk::Key::_2 => GrowthStep::Fixed(300.0),
-                    gdk::Key::_3 => GrowthStep::SlideFraction(0.25),
-                    gdk::Key::_4 => GrowthStep::SlideFraction(0.5),
-                    _ => return glib::Propagation::Proceed,
-                };
-                canvas.set_growth(step);
-                glib::Propagation::Stop
+            move |_| {
+                canvas.save_blocking();
+                glib::Propagation::Proceed
             }
         ));
-        window.add_controller(keys);
         window.present();
+        // `snotes lecture.pdf` imports it; `snotes <page folder>` opens that page.
+        if let Some(arg) = std::env::args_os().nth(1) {
+            let path = std::path::PathBuf::from(arg);
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            {
+                canvas.import_pdf(path);
+            } else {
+                canvas.open_page(path);
+            }
+        }
     });
-    app.run()
+    // Arguments are handled in `connect_activate`; GIO must not treat them as files.
+    app.run_with_args::<&str>(&[])
 }
 
 #[cfg(not(feature = "gui"))]

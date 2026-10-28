@@ -159,6 +159,48 @@ impl DeckLayout {
         })
     }
 
+    /// Page y of every row boundary: each row's top, then the bottom of the
+    /// last row. The engine holds an invisible anchor stroke at each, so its
+    /// undo and redo carry the layout along with the ink.
+    pub fn boundaries(&self) -> Vec<f64> {
+        let mut ys = Vec::with_capacity(self.rows.len() + 1);
+        let mut y = 0.0;
+        ys.push(y);
+        for row in &self.rows {
+            y += row.height();
+            ys.push(y);
+        }
+        ys
+    }
+
+    /// Take row heights from the anchors' positions after an undo or redo.
+    /// Returns whether anything changed. Anchors that do not fit (wrong
+    /// count, rows shorter than their slide) are ignored: a damaged anchor
+    /// must never break the page.
+    pub fn follow_boundaries(&mut self, ys: &[f64]) -> bool {
+        if ys.len() != self.rows.len() + 1 {
+            return false;
+        }
+        let extras: Vec<f64> = self
+            .rows
+            .iter()
+            .zip(ys.windows(2))
+            .map(|(row, w)| w[1] - w[0] - (row.slide_height() + ROW_PAD))
+            .collect();
+        if extras.iter().any(|e| !e.is_finite() || *e < -0.5) {
+            return false;
+        }
+        let mut changed = false;
+        for (row, extra) in self.rows.iter_mut().zip(extras) {
+            let extra = (extra.max(0.0) * 1000.0).round() / 1000.0;
+            if (row.extra_height - extra).abs() > 1e-6 {
+                row.extra_height = extra;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// The rows as saved in `page.json`.
     pub fn to_specs(&self) -> Vec<RowSpec> {
         self.rows
@@ -292,6 +334,47 @@ mod tests {
     fn tidy_ignores_partial_steps() {
         let mut l = layout(&[100.0]);
         assert_eq!(l.tidy(0, None), None);
+    }
+
+    #[test]
+    fn boundaries_are_the_row_tops_and_the_page_bottom() {
+        let l = layout(&[0.0, 150.0, 0.0]);
+        let ys = l.boundaries();
+        assert_eq!(ys.len(), 4);
+        assert_eq!(ys[0], 0.0);
+        assert_eq!(ys[1], l.top(1));
+        assert_eq!(ys[2], l.top(2));
+        assert_eq!(ys[3], l.total_height());
+    }
+
+    #[test]
+    fn rows_follow_moved_boundaries() {
+        let mut l = layout(&[0.0, 0.0, 0.0]);
+        let mut ys = l.boundaries();
+        // Row 0 grew by a step: every boundary below it moved.
+        for y in &mut ys[1..] {
+            *y += GROWTH_STEP;
+        }
+        assert!(l.follow_boundaries(&ys));
+        assert_eq!(l.row(0).extra_height, GROWTH_STEP);
+        assert_eq!(l.row(1).extra_height, 0.0);
+        assert!(!l.follow_boundaries(&ys), "nothing changed the second time");
+        // And back, as an undo would.
+        assert!(l.follow_boundaries(&layout(&[0.0, 0.0, 0.0]).boundaries()));
+        assert_eq!(l.row(0).extra_height, 0.0);
+    }
+
+    #[test]
+    fn damaged_boundaries_are_ignored() {
+        let mut l = layout(&[150.0, 0.0]);
+        let before = l.clone();
+        assert!(!l.follow_boundaries(&[0.0, 100.0]), "wrong count");
+        assert!(
+            !l.follow_boundaries(&[0.0, 10.0, 500.0]),
+            "row shorter than its slide"
+        );
+        assert!(!l.follow_boundaries(&[0.0, f64::NAN, 500.0]));
+        assert_eq!(l, before);
     }
 
     #[test]

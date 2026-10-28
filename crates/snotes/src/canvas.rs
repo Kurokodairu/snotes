@@ -1,12 +1,24 @@
 //! GTK widget that hosts the ink engine: forwards pen input in, draws the
 //! engine out. Phase 0 spike, no page/row model yet.
 
+use crate::engine::pdf;
 use crate::engine::{PenSample, PenTool, Rgba, Tool, Update};
-use crate::rows::{self, GrowthStep, Rows};
+use crate::layout::SLIDE_W;
+use crate::session::Session;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use gtk4::{gdk, glib, graphene, gsk, Native};
+use gtk4::{gdk, gio, glib, graphene, gsk, Native};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+type StatusHandler = Box<dyn Fn(&str)>;
+
+/// Autosave this long after the last change.
+const SAVE_DELAY: Duration = Duration::from_millis(1500);
+/// Slide bitmaps are rendered at one of these pixels-per-unit scales.
+const SLIDE_SCALES: [f64; 6] = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+/// Slides this many rows beyond the visible ones stay in memory.
+const SLIDE_KEEP_ROWS: usize = 2;
 
 glib::wrapper! {
     pub struct Canvas(ObjectSubclass<imp::Canvas>)
@@ -29,32 +41,236 @@ impl Canvas {
         self.apply(update);
     }
 
-    /// Spike: choose how much a row grows when a stroke ends in its band.
-    pub fn set_growth(&self, step: GrowthStep) {
-        self.imp().step.set(step);
+    /// Called with a short message about what is happening to the page.
+    pub fn set_status_handler(&self, handler: impl Fn(&str) + 'static) {
+        *self.imp().status.borrow_mut() = Some(Box::new(handler));
+    }
+
+    fn status(&self, message: &str) {
+        if let Some(handler) = self.imp().status.borrow().as_ref() {
+            handler(message);
+        }
+    }
+
+    /// Where imported pages go: `$SNOTES_ROOT`, else `~/Documents/SnoteS`.
+    fn root() -> PathBuf {
+        std::env::var_os("SNOTES_ROOT")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Documents/SnoteS")))
+            .unwrap_or_else(|| PathBuf::from("SnoteS"))
+    }
+
+    /// Import a lecture PDF as a new deck page and open it.
+    pub fn import_pdf(&self, pdf_path: PathBuf) {
+        let stem = pdf_path
+            .file_stem()
+            .map_or_else(|| "lecture".into(), |s| s.to_string_lossy().into_owned());
+        let date = glib::DateTime::now_local()
+            .ok()
+            .and_then(|d| d.format("%Y-%m-%d").ok())
+            .map_or_else(String::new, |d| d.to_string());
+        let section = Self::root().join("Inbox").join("Lectures");
+        let mut dir = section.join(format!("{date}-{stem}"));
+        let mut n = 2;
+        while dir.exists() {
+            dir = section.join(format!("{date}-{stem}-{n}"));
+            n += 1;
+        }
+        self.status("Importing…");
+        self.start_session(move || Session::import(&pdf_path, &dir));
+    }
+
+    /// Open an existing page folder.
+    pub fn open_page(&self, dir: PathBuf) {
+        self.status("Opening…");
+        self.start_session(move || Session::open(&dir));
+    }
+
+    /// Run the slow part (reading and parsing the PDF) off the main thread.
+    fn start_session(&self, load: impl FnOnce() -> Result<Session, String> + Send + 'static) {
+        let obj = self.downgrade();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(load).await;
+            let Some(obj) = obj.upgrade() else { return };
+            match result {
+                Ok(Ok(session)) => obj.open_session(session),
+                Ok(Err(e)) => obj.status(&format!("Could not open page: {e}")),
+                Err(_) => obj.status("Could not open page: internal error"),
+            }
+        });
+    }
+
+    fn open_session(&self, mut session: Session) {
+        // Flush the page that is being left.
+        self.save_blocking();
+        let strokes = match session.load_strokes() {
+            Ok(s) => s,
+            Err(e) => {
+                self.status(&format!("Could not read ink: {e}"));
+                return;
+            }
+        };
+        let imp = self.imp();
+        let name = session
+            .path()
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let update = {
+            let mut engine = imp.engine.borrow_mut();
+            let mut update = engine.import_strokes(&strokes, &session.boundaries());
+            update.merge(engine.reset_view());
+            update
+        };
+        imp.slides.borrow_mut().clear();
+        imp.slide_requested.borrow_mut().clear();
+        imp.generation.set(imp.generation.get() + 1);
+        imp.active_row.set(None);
+        imp.dirty.set(false);
+        *imp.session.borrow_mut() = Some(session);
+        self.apply(update);
+        self.status(&format!("{name} — saved"));
         self.queue_draw();
     }
 
-    /// Spike: grow the row whose band the last ink stroke ended in.
-    fn grow_after_stroke(&self) {
+    /// A stroke ended in a row's growth band: grow it by one step.
+    /// Leaving a row tidies the extra space it left empty.
+    fn after_stroke(&self) {
         let imp = self.imp();
         let Some((_, y)) = imp.engine.borrow_mut().take_stroke_end() else {
             return;
         };
-        let delta = imp.step.get().px();
-        let mut rows = imp.rows.borrow_mut();
-        let Some(i) = rows.band_at(y).filter(|_| delta > 0.0) else {
+        let mut guard = imp.session.borrow_mut();
+        let Some(session) = guard.as_mut() else {
             return;
         };
-        let boundary = rows.bottom(i);
-        rows.grow(i, delta);
-        imp.grown.set(imp.grown.get() + 1);
-        drop(rows);
-        let update = imp
-            .engine
-            .borrow_mut()
-            .insert_vertical_space(boundary, delta, Instant::now());
-        self.apply(update);
+        let (shifts, row) = session.on_stroke_end(y, imp.active_row.get(), || {
+            imp.engine.borrow().export_strokes().0
+        });
+        imp.active_row.set(row);
+        // `apply` looks at the session again, so release it first.
+        drop(guard);
+
+        for shift in &shifts {
+            let update = imp.engine.borrow_mut().insert_vertical_space(
+                shift.at,
+                shift.delta,
+                Instant::now(),
+            );
+            self.apply(update);
+        }
+        if !shifts.is_empty() {
+            self.mark_dirty();
+        }
+    }
+
+    fn mark_dirty(&self) {
+        let imp = self.imp();
+        imp.dirty.set(true);
+        self.status("Unsaved changes…");
+        if imp.save_timer.borrow().is_some() {
+            return;
+        }
+        let obj = self.downgrade();
+        let id = glib::timeout_add_local_once(SAVE_DELAY, move || {
+            if let Some(obj) = obj.upgrade() {
+                *obj.imp().save_timer.borrow_mut() = None;
+                obj.save_in_background();
+            }
+        });
+        *imp.save_timer.borrow_mut() = Some(id);
+    }
+
+    /// Plan on the main thread (cheap), write on a worker.
+    fn save_in_background(&self) {
+        let imp = self.imp();
+        if imp.saving.get() {
+            // Rescheduled when the running save finishes.
+            return;
+        }
+        let Some(plan) = self.plan_save() else { return };
+        imp.dirty.set(false);
+        if plan.is_empty() {
+            self.status_saved();
+            return;
+        }
+        imp.saving.set(true);
+        self.status("Saving…");
+        let obj = self.downgrade();
+        let generation = imp.generation.get();
+        glib::spawn_future_local(async move {
+            let job = plan.clone();
+            let result = gio::spawn_blocking(move || job.run()).await;
+            let Some(obj) = obj.upgrade() else { return };
+            let imp = obj.imp();
+            imp.saving.set(false);
+            if imp.generation.get() != generation {
+                return;
+            }
+            match result {
+                Ok(Ok(())) => {
+                    if let Some(s) = imp.session.borrow_mut().as_mut() {
+                        s.mark_saved(&plan);
+                    }
+                    if imp.dirty.get() {
+                        obj.mark_dirty();
+                    } else {
+                        obj.status_saved();
+                    }
+                }
+                Ok(Err(e)) => {
+                    imp.dirty.set(true);
+                    obj.status(&format!("Save failed: {e}"));
+                }
+                Err(_) => obj.status("Save failed: internal error"),
+            }
+        });
+    }
+
+    fn status_saved(&self) {
+        let name = self
+            .imp()
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|s| {
+                s.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        self.status(&format!("{name} — saved"));
+    }
+
+    fn plan_save(&self) -> Option<crate::session::SavePlan> {
+        let imp = self.imp();
+        let session = imp.session.borrow();
+        let session = session.as_ref()?;
+        let (strokes, skipped) = imp.engine.borrow().export_strokes();
+        if skipped > 0 {
+            eprintln!("{skipped} strokes cannot be saved yet (text, images, other shapes)");
+        }
+        Some(session.plan_save(&strokes))
+    }
+
+    /// Write everything now, for closing the window or switching pages.
+    pub fn save_blocking(&self) {
+        let imp = self.imp();
+        if let Some(id) = imp.save_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let Some(plan) = self.plan_save() else { return };
+        if plan.is_empty() {
+            return;
+        }
+        match plan.run() {
+            Ok(()) => {
+                if let Some(s) = imp.session.borrow_mut().as_mut() {
+                    s.mark_saved(&plan);
+                }
+                imp.dirty.set(false);
+            }
+            Err(e) => self.status(&format!("Save failed: {e}")),
+        }
     }
 
     fn pan_by(&self, dx: f64, dy: f64) {
@@ -67,19 +283,67 @@ impl Canvas {
         self.apply(update);
     }
 
+    /// Undo one user action. A stroke that made a row grow (or tidy another
+    /// row) is one action: steps that only moved the rows go back with it.
     pub fn undo(&self) {
-        let update = self.imp().engine.borrow_mut().undo(Instant::now());
-        self.apply(update);
+        let imp = self.imp();
+        loop {
+            let before = imp.engine.borrow().boundary_ys();
+            let update = imp.engine.borrow_mut().undo(Instant::now());
+            self.apply(update);
+            let rows_moved = self.follow_anchors();
+            let more = imp.engine.borrow().can_undo();
+            if !rows_moved || !more {
+                break;
+            }
+            // Guard against a step that moved the rows without changing them.
+            if imp.engine.borrow().boundary_ys() == before {
+                break;
+            }
+        }
+        imp.active_row.set(None);
     }
 
+    /// Redo one user action, with the row shifts that came after it.
     pub fn redo(&self) {
-        let update = self.imp().engine.borrow_mut().redo(Instant::now());
+        let imp = self.imp();
+        let update = imp.engine.borrow_mut().redo(Instant::now());
         self.apply(update);
+        self.follow_anchors();
+        while imp.engine.borrow().can_redo() {
+            let update = imp.engine.borrow_mut().redo(Instant::now());
+            self.apply(update);
+            if !self.follow_anchors() {
+                // That was the next user action, not a row shift: put it back.
+                let update = imp.engine.borrow_mut().undo(Instant::now());
+                self.apply(update);
+                break;
+            }
+        }
+        imp.active_row.set(None);
+    }
+
+    /// Re-read the row heights from the engine's anchors. True if they changed.
+    fn follow_anchors(&self) -> bool {
+        let imp = self.imp();
+        let ys = imp.engine.borrow().boundary_ys();
+        let changed = imp
+            .session
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|s| s.follow_boundaries(&ys));
+        if changed {
+            self.queue_draw();
+        }
+        changed
     }
 
     fn apply(&self, update: Update) {
         if update.redraw {
             self.queue_draw();
+        }
+        if update.modified && self.imp().session.borrow().is_some() {
+            self.mark_dirty();
         }
     }
 }
@@ -112,6 +376,7 @@ mod imp {
     use super::*;
     use crate::engine::InkEngine;
     use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
 
     #[derive(Default)]
     pub struct Canvas {
@@ -122,9 +387,19 @@ mod imp {
         /// Last cumulative drag offset / pinch scale, to turn them into deltas.
         pub(super) drag_last: Cell<(f64, f64)>,
         pub(super) zoom_last: Cell<f64>,
-        pub(super) rows: RefCell<Rows>,
-        pub(super) step: Cell<GrowthStep>,
-        pub(super) grown: Cell<u32>,
+        pub(super) session: RefCell<Option<Session>>,
+        /// Rendered slides by slide number, with the scale they were rendered at.
+        pub(super) slides: RefCell<HashMap<u32, (gdk::Texture, f64)>>,
+        /// Highest scale requested per slide, so each is rendered once.
+        pub(super) slide_requested: RefCell<HashMap<u32, f64>>,
+        /// Bumped when a page opens, so late results for the old page are dropped.
+        pub(super) generation: Cell<u32>,
+        /// Row of the last stroke, to tidy it up when the pen moves on.
+        pub(super) active_row: Cell<Option<usize>>,
+        pub(super) dirty: Cell<bool>,
+        pub(super) saving: Cell<bool>,
+        pub(super) save_timer: RefCell<Option<glib::SourceId>>,
+        pub(super) status: RefCell<Option<StatusHandler>>,
     }
 
     #[glib::object_subclass]
@@ -225,58 +500,136 @@ mod imp {
             let obj = self.obj();
             let (w, h) = (f64::from(obj.width()), f64::from(obj.height()));
             snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
+            self.draw_page(snapshot, w, h);
             if let Err(e) = self.engine.borrow().draw(snapshot, w, h) {
                 eprintln!("snapshot failed: {e}");
             }
-            self.draw_rows(snapshot);
             snapshot.pop();
         }
     }
 
     impl Canvas {
-        /// Spike overlay: placeholder slides, growth bands and a status line.
-        fn draw_rows(&self, snapshot: &gtk4::Snapshot) {
+        /// The page: white sheet, slides, then (drawn by the caller) ink on top.
+        fn draw_page(&self, snapshot: &gtk4::Snapshot, w: f64, h: f64) {
             let (ox, oy, zoom) = self.engine.borrow().view();
-            let rows = self.rows.borrow();
             let rect = |x: f64, y: f64, w: f64, h: f64| {
                 graphene::Rect::new(x as f32, y as f32, w as f32, h as f32)
             };
-            let slide = gdk::RGBA::new(0.45, 0.45, 0.55, 0.14);
-            let edge = gdk::RGBA::new(0.45, 0.45, 0.55, 0.7);
-            let band = gdk::RGBA::new(0.2, 0.65, 0.35, 0.10);
-            let line = gdk::RGBA::new(0.2, 0.4, 0.8, 0.6);
+            snapshot.append_color(
+                &gdk::RGBA::new(0.90, 0.90, 0.92, 1.0),
+                &rect(0.0, 0.0, w, h),
+            );
 
+            let session = self.session.borrow();
+            let Some(session) = session.as_ref() else {
+                let sheet = rect(-ox, -oy, w + ox, h + oy);
+                snapshot.append_color(&gdk::RGBA::WHITE, &sheet);
+                let hint = self
+                    .obj()
+                    .create_pango_layout(Some("Import a PDF or open a page to start."));
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(40.0, 40.0));
+                snapshot.append_layout(&hint, &gdk::RGBA::new(0.4, 0.4, 0.45, 1.0));
+                snapshot.restore();
+                return;
+            };
+            let layout = &session.layout;
+            let page_h = layout.total_height() * zoom;
+            snapshot.append_color(&gdk::RGBA::WHITE, &rect(-ox, -oy, w + ox, page_h));
+
+            // Rows in view, and a margin of rows whose slides stay in memory.
+            let (top_doc, bottom_doc) = (oy / zoom, (oy + h) / zoom);
+            let visible: Vec<usize> = (0..layout.len())
+                .filter(|&i| layout.bottom(i) >= top_doc && layout.top(i) <= bottom_doc)
+                .collect();
+            let (first, last) = match (visible.first(), visible.last()) {
+                (Some(f), Some(l)) => (*f, *l),
+                _ => (0, 0),
+            };
+            let keep: std::collections::HashSet<u32> = (first.saturating_sub(SLIDE_KEEP_ROWS)
+                ..=(last + SLIDE_KEEP_ROWS).min(layout.len().saturating_sub(1)))
+                .map(|i| layout.row(i).slide)
+                .collect();
+            self.slides
+                .borrow_mut()
+                .retain(|slide, _| keep.contains(slide));
+            self.slide_requested
+                .borrow_mut()
+                .retain(|slide, _| keep.contains(slide));
+
+            let scale = slide_scale(zoom * f64::from(self.obj().scale_factor()));
             snapshot.save();
             snapshot.translate(&graphene::Point::new(-ox as f32, -oy as f32));
             snapshot.scale(zoom as f32, zoom as f32);
-            for i in 0..rows.len() {
-                let top = rows.top(i);
-                let bottom = rows.bottom(i);
-                let slide_rect = rect(rows::SLIDE_X, top + 10.0, rows::SLIDE_W, rows::SLIDE_H);
-                snapshot.append_color(&slide, &slide_rect);
+            let edge = gdk::RGBA::new(0.45, 0.45, 0.55, 0.7);
+            let line = gdk::RGBA::new(0.2, 0.4, 0.8, 0.35);
+            for &i in &visible {
+                let slide = layout.row(i).slide;
+                let (x, y, sw, sh) = layout.slide_rect(i);
+                let slide_rect = rect(x, y, sw, sh);
+                match self.slides.borrow().get(&slide) {
+                    Some((texture, _)) => snapshot.append_texture(texture, &slide_rect),
+                    None => {
+                        snapshot.append_color(&gdk::RGBA::new(0.95, 0.95, 0.97, 1.0), &slide_rect)
+                    }
+                }
+                self.request_slide(slide, scale);
                 snapshot.append_border(
                     &gsk::RoundedRect::from_rect(slide_rect, 0.0),
-                    &[1.5; 4],
+                    &[1.0; 4],
                     &[edge; 4],
                 );
-                snapshot.append_color(
-                    &band,
-                    &rect(0.0, bottom - rows::BAND_H, rows::PAGE_W, rows::BAND_H),
-                );
-                snapshot.append_color(&line, &rect(0.0, bottom - 1.0, rows::PAGE_W, 1.5));
+                snapshot.append_color(&line, &rect(0.0, layout.bottom(i) - 1.0, 4000.0, 1.0));
             }
             snapshot.restore();
+        }
 
-            let text = format!(
-                "growth: {}   grown {}x   keys: 0 off, 1 fixed 150, 2 fixed 300, 3 25% slide, 4 50% slide",
-                self.step.get().label(),
-                self.grown.get()
-            );
-            let layout = self.obj().create_pango_layout(Some(&text));
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(12.0, 8.0));
-            snapshot.append_layout(&layout, &gdk::RGBA::new(0.1, 0.3, 0.7, 1.0));
-            snapshot.restore();
+        /// Render a slide in the background; the texture appears when ready.
+        fn request_slide(&self, slide: u32, scale: f64) {
+            {
+                let mut requested = self.slide_requested.borrow_mut();
+                if requested.get(&slide).is_some_and(|s| *s >= scale) {
+                    return;
+                }
+                requested.insert(slide, scale);
+            }
+            let Some(pdf_bytes) = self.session.borrow().as_ref().map(Session::pdf) else {
+                return;
+            };
+            let generation = self.generation.get();
+            let obj = self.obj().downgrade();
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || {
+                    pdf::render_slide(&pdf_bytes, slide as usize - 1, SLIDE_W, scale)
+                })
+                .await;
+                let Some(obj) = obj.upgrade() else { return };
+                let imp = obj.imp();
+                if imp.generation.get() != generation {
+                    return;
+                }
+                match result {
+                    Ok(Ok(bitmap)) => {
+                        let bytes = glib::Bytes::from_owned(bitmap.rgba_premultiplied);
+                        let texture = gdk::MemoryTexture::new(
+                            bitmap.pixel_width as i32,
+                            bitmap.pixel_height as i32,
+                            gdk::MemoryFormat::R8g8b8a8Premultiplied,
+                            &bytes,
+                            bitmap.pixel_width as usize * 4,
+                        );
+                        // Dropped again if the slide scrolled out of the keep range.
+                        if imp.slide_requested.borrow().contains_key(&slide) {
+                            imp.slides
+                                .borrow_mut()
+                                .insert(slide, (texture.upcast(), scale));
+                            obj.queue_draw();
+                        }
+                    }
+                    Ok(Err(e)) => eprintln!("slide {slide} failed to render: {e}"),
+                    Err(_) => eprintln!("slide {slide} failed to render: internal error"),
+                }
+            });
         }
 
         fn handle_event(&self, event: &gdk::Event) -> glib::Propagation {
@@ -341,12 +694,12 @@ mod imp {
                         PenState::Proximity => engine.pen_proximity(sample, tool, at),
                         PenState::Up => engine.pen_up(sample, tool, at),
                     };
-                    update.redraw |= u.redraw;
+                    update.merge(u);
                 }
             }
             self.pen_state.set(state);
             self.obj().apply(update);
-            self.obj().grow_after_stroke();
+            self.obj().after_stroke();
             glib::Propagation::Stop
         }
 
@@ -422,4 +775,12 @@ mod imp {
             Some(out)
         }
     }
+}
+
+/// Quantised render scale (pixels per unit) for a given on-screen scale.
+fn slide_scale(wanted: f64) -> f64 {
+    SLIDE_SCALES
+        .into_iter()
+        .find(|s| *s >= wanted)
+        .unwrap_or(SLIDE_SCALES[SLIDE_SCALES.len() - 1])
 }

@@ -21,6 +21,15 @@ use std::sync::Arc;
 /// Points used to approximate an ellipse outline.
 const ELLIPSE_POINTS: usize = 64;
 
+/// Row boundaries are held by invisible one-point strokes this far left of
+/// the page. Pen input is clamped at x = 0, so no tool can reach them, but the
+/// vertical-space tool and undo/redo move them together with the ink.
+const ANCHOR_X: f64 = -1000.0;
+
+fn is_anchor(stroke: &Stroke) -> bool {
+    matches!(stroke, Stroke::BrushStroke(b) if b.path.start.pos.x <= ANCHOR_X / 2.0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InkTool {
     Pen,
@@ -86,6 +95,9 @@ impl InkEngine {
         let mut out = Vec::new();
         let mut skipped = 0;
         for key in keys {
+            if is_anchor(&snap.stroke_components[key]) {
+                continue;
+            }
             let highlighter = snap
                 .chrono_components
                 .get(key)
@@ -122,12 +134,35 @@ impl InkEngine {
         (out, skipped)
     }
 
-    /// Replace every stroke in the engine by `strokes` (undo history resets).
-    pub fn import_strokes(&mut self, strokes: &[InkStroke]) -> Update {
+    /// Page y of every row boundary, read from the anchors, top to bottom.
+    pub fn boundary_ys(&self) -> Vec<f64> {
+        let snap = self.inner.take_snapshot();
+        let mut ys: Vec<f64> = snap
+            .stroke_components
+            .values()
+            .filter(|s| is_anchor(s))
+            .filter_map(|s| match &**s {
+                Stroke::BrushStroke(b) => Some(b.path.start.pos.y),
+                _ => None,
+            })
+            .collect();
+        ys.sort_by(f64::total_cmp);
+        ys
+    }
+
+    /// Replace every stroke in the engine by `strokes`, plus an anchor at each
+    /// of `boundaries` (undo history resets).
+    pub fn import_strokes(&mut self, strokes: &[InkStroke], boundaries: &[f64]) -> Update {
         let mut snap = self.inner.take_snapshot();
         let mut comps: SlotMap<StrokeKey, Arc<Stroke>> = SlotMap::with_key();
         let mut chrono = SecondaryMap::new();
-        for (i, s) in strokes.iter().enumerate() {
+        let anchors = boundaries.iter().map(|y| InkStroke {
+            tool: InkTool::Pen,
+            colour: [0.0; 4],
+            width: 0.01,
+            points: vec![[ANCHOR_X, *y, 0.5]],
+        });
+        for (i, s) in anchors.chain(strokes.iter().cloned()).enumerate() {
             let elements = s
                 .points
                 .iter()
@@ -191,7 +226,7 @@ mod tests {
 
     fn page(strokes: &[InkStroke]) -> Vec<InkStroke> {
         let mut e = active();
-        e.import_strokes(strokes);
+        e.import_strokes(strokes, &[]);
         e.export_strokes().0
     }
 
@@ -265,9 +300,9 @@ mod tests {
     fn import_replaces_existing_ink_and_empty_import_clears() {
         let mut e = active();
         draw(&mut e, (100.0, 100.0), (300.0, 160.0));
-        e.import_strokes(&[sample_stroke(InkTool::Pen)]);
+        e.import_strokes(&[sample_stroke(InkTool::Pen)], &[]);
         assert_eq!(e.export_strokes().0.len(), 1);
-        e.import_strokes(&[]);
+        e.import_strokes(&[], &[]);
         assert!(e.export_strokes().0.is_empty());
     }
 
@@ -276,8 +311,47 @@ mod tests {
         let mut e = active();
         e.pan_by(0.0, -120.0);
         let view = e.view();
-        e.import_strokes(&[sample_stroke(InkTool::Pen)]);
+        e.import_strokes(&[sample_stroke(InkTool::Pen)], &[]);
         assert_eq!(e.view(), view);
+    }
+
+    #[test]
+    fn anchors_are_invisible_to_export_and_come_back_in_order() {
+        let mut e = active();
+        e.import_strokes(&[sample_stroke(InkTool::Pen)], &[0.0, 300.0, 650.0]);
+        assert_eq!(e.export_strokes(), (vec![sample_stroke(InkTool::Pen)], 0));
+        assert_eq!(e.boundary_ys(), [0.0, 300.0, 650.0]);
+    }
+
+    #[test]
+    fn vertical_space_moves_anchors_and_undo_puts_them_back() {
+        let mut e = active();
+        e.import_strokes(&[], &[0.0, 300.0, 650.0]);
+        e.insert_vertical_space(300.0, 150.0, Instant::now());
+        assert_eq!(e.boundary_ys(), [0.0, 450.0, 800.0]);
+        e.undo(Instant::now());
+        assert_eq!(e.boundary_ys(), [0.0, 300.0, 650.0]);
+        e.redo(Instant::now());
+        assert_eq!(e.boundary_ys(), [0.0, 450.0, 800.0]);
+    }
+
+    #[test]
+    fn a_shift_with_no_ink_below_still_moves_the_last_anchor() {
+        let mut e = active();
+        e.import_strokes(&[], &[0.0, 300.0]);
+        e.insert_vertical_space(300.0, 150.0, Instant::now());
+        assert_eq!(e.boundary_ys(), [0.0, 450.0]);
+    }
+
+    #[test]
+    fn the_eraser_cannot_reach_the_anchors() {
+        let mut e = active();
+        e.import_strokes(&[], &[0.0, 300.0]);
+        e.set_tool(Tool::Eraser);
+        // Sweep the whole left side of the page, starting inside it.
+        draw(&mut e, (90.0, 0.0), (90.0, 600.0));
+        draw(&mut e, (96.0, 296.0), (-900.0, 296.0));
+        assert_eq!(e.boundary_ys(), [0.0, 300.0]);
     }
 
     #[test]

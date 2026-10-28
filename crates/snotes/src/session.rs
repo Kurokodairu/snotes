@@ -7,7 +7,7 @@
 
 use crate::engine::ink::{InkStroke, InkTool};
 use crate::engine::pdf;
-use crate::layout::DeckLayout;
+use crate::layout::{DeckLayout, Shift};
 use crate::store::{
     DeckRef, InkFile, PageBody, PageDir, PageFile, RowSpec, Stroke, StrokeTool, SCHEMA,
 };
@@ -175,6 +175,43 @@ impl Session {
         }
     }
 
+    /// An ink stroke just ended at page height `y`. Leaving a row tidies the
+    /// extra space it left empty; ending in a row's growth band grows that
+    /// row. Returns the shifts for the engine to apply, in order, and the row
+    /// the pen is now in. `strokes` is only called when a tidy needs the ink.
+    pub fn on_stroke_end(
+        &mut self,
+        y: f64,
+        active_row: Option<usize>,
+        strokes: impl FnOnce() -> Vec<InkStroke>,
+    ) -> (Vec<Shift>, Option<usize>) {
+        let mut shifts = Vec::new();
+        let row = self.layout.owner_row(y);
+        if let (Some(prev), Some(row)) = (active_row, row) {
+            if prev != row {
+                let lowest = lowest_ink_in_row(&self.layout, prev, &strokes());
+                shifts.extend(self.layout.tidy(prev, lowest));
+            }
+        }
+        // A tidied row above moves this one up, so look the stroke end up again.
+        let y_now = shifted_y(y, &shifts);
+        if let Some(i) = self.layout.band_at(y_now) {
+            shifts.push(self.layout.grow(i));
+        }
+        (shifts, self.layout.owner_row(y_now))
+    }
+
+    /// Page y of every row boundary, for the engine's anchors.
+    pub fn boundaries(&self) -> Vec<f64> {
+        self.layout.boundaries()
+    }
+
+    /// After an undo or redo, take the row heights from the engine's anchors.
+    /// Returns whether the layout changed.
+    pub fn follow_boundaries(&mut self, ys: &[f64]) -> bool {
+        self.layout.follow_boundaries(ys)
+    }
+
     /// Record that `plan` reached the disk.
     pub fn mark_saved(&mut self, plan: &SavePlan) {
         for (slide, file) in &plan.ink {
@@ -188,6 +225,33 @@ impl Session {
             self.saved_rows = rows.clone();
         }
     }
+}
+
+/// Where page y lands after row shifts (rows at or below a shift move).
+fn shifted_y(y: f64, shifts: &[Shift]) -> f64 {
+    shifts
+        .iter()
+        .fold(y, |y, s| if y >= s.at { y + s.delta } else { y })
+}
+
+/// Lowest ink of row `i`, relative to its top, among strokes that start in it.
+fn lowest_ink_in_row(layout: &DeckLayout, i: usize, strokes: &[InkStroke]) -> Option<f64> {
+    let top = layout.top(i);
+    strokes
+        .iter()
+        .filter(|s| {
+            s.points
+                .first()
+                .is_some_and(|p| layout.owner_row(p[1]) == Some(i))
+        })
+        .flat_map(|s| s.points.iter().map(|p| p[1] - top))
+        .reduce(f64::max)
+}
+
+/// Three decimals, like the files themselves, so a stroke that goes into the
+/// engine and comes back compares equal to what is on disk.
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
 }
 
 fn to_store(s: &InkStroke, top: f64) -> Stroke {
@@ -367,6 +431,108 @@ mod tests {
         assert_eq!(reopened.layout.row(0).extra_height, shift.delta);
         let back = reopened.load_strokes().unwrap();
         assert_eq!(back[1].points[0][1], y2 + shift.delta);
+    }
+
+    #[test]
+    fn a_page_that_came_back_from_the_engine_plans_no_ink_writes() {
+        let (_tmp, mut session) = imported(2);
+        // Offsets that do not survive adding and subtracting the row top.
+        let y = session.layout.top(1) + 0.1 + 0.2;
+        let strokes = vec![stroke_at(600.3, y), stroke_at(700.1, 0.7)];
+        save(&mut session, &strokes);
+
+        let mut reopened = Session::open(session.path()).unwrap();
+        let back = reopened.load_strokes().unwrap();
+        assert!(reopened.plan_save(&back).is_empty());
+    }
+
+    fn ends_at(
+        session: &mut Session,
+        y: f64,
+        active: Option<usize>,
+    ) -> (Vec<Shift>, Option<usize>) {
+        session.on_stroke_end(y, active, Vec::new)
+    }
+
+    #[test]
+    fn a_stroke_ending_in_the_band_grows_its_row() {
+        let (_tmp, mut session) = imported(3);
+        let y = session.layout.bottom(0) - 10.0;
+        let old_bottom = session.layout.bottom(0);
+        let (shifts, row) = ends_at(&mut session, y, None);
+        assert_eq!(
+            shifts,
+            [Shift {
+                at: old_bottom,
+                delta: crate::layout::GROWTH_STEP
+            }]
+        );
+        assert_eq!(row, Some(0));
+        assert_eq!(
+            session.layout.row(0).extra_height,
+            crate::layout::GROWTH_STEP
+        );
+    }
+
+    #[test]
+    fn a_stroke_ending_mid_row_changes_nothing() {
+        let (_tmp, mut session) = imported(3);
+        let y = session.layout.top(1) + 40.0;
+        let (shifts, row) = ends_at(&mut session, y, Some(1));
+        assert!(shifts.is_empty());
+        assert_eq!(row, Some(1));
+    }
+
+    #[test]
+    fn leaving_a_row_tidies_its_empty_extra_space() {
+        let (_tmp, mut session) = imported(3);
+        session.layout.grow(0);
+        session.layout.grow(0);
+        let y = session.layout.top(1) + 40.0;
+        let (shifts, row) = ends_at(&mut session, y, Some(0));
+        let removed: f64 = shifts.iter().map(|s| s.delta).sum();
+        assert_eq!(removed, -2.0 * crate::layout::GROWTH_STEP);
+        assert_eq!(session.layout.row(0).extra_height, 0.0);
+        assert_eq!(
+            row,
+            Some(1),
+            "the pen is in row 1, which moved up with the space"
+        );
+    }
+
+    #[test]
+    fn tidying_a_row_above_moves_the_band_hit_with_it() {
+        let (_tmp, mut session) = imported(3);
+        session.layout.grow(0);
+        // The stroke ends in row 1's band, measured before row 0 collapses.
+        let y = session.layout.bottom(1) - 10.0;
+        let (shifts, row) = ends_at(&mut session, y, Some(0));
+        assert_eq!(shifts.len(), 2, "tidy row 0, then grow row 1: {shifts:?}");
+        assert_eq!(shifts[0].delta, -crate::layout::GROWTH_STEP);
+        assert_eq!(shifts[1].delta, crate::layout::GROWTH_STEP);
+        assert_eq!(row, Some(1));
+        assert_eq!(session.layout.row(0).extra_height, 0.0);
+        assert_eq!(
+            session.layout.row(1).extra_height,
+            crate::layout::GROWTH_STEP
+        );
+    }
+
+    #[test]
+    fn tidy_keeps_space_that_has_ink_in_it() {
+        let (_tmp, mut session) = imported(3);
+        session.layout.grow(0);
+        session.layout.grow(0);
+        // Ink 120 above the row's bottom: no whole step can go without
+        // cutting into it or its band.
+        let ink_y = session.layout.bottom(0) - 120.0;
+        let y = session.layout.top(1) + 40.0;
+        let (shifts, _) = session.on_stroke_end(y, Some(0), || vec![stroke_at(600.0, ink_y)]);
+        assert!(shifts.is_empty(), "{shifts:?}");
+        assert_eq!(
+            session.layout.row(0).extra_height,
+            2.0 * crate::layout::GROWTH_STEP
+        );
     }
 
     #[test]

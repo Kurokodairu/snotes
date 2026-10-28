@@ -8,6 +8,7 @@ use crate::snap::{SnapDetector, SnapEvent};
 use rnote_compose::builders::ShapeBuilderType;
 use rnote_compose::penevent::PenEvent;
 use rnote_compose::penpath::Element;
+use rnote_engine::document::background::PatternStyle;
 use rnote_engine::engine::{EngineConfig, EngineConfigShared};
 use rnote_engine::engine::{EngineTask, EngineTaskReceiver};
 use rnote_engine::pens::pensconfig::brushconfig::BrushStyle;
@@ -86,15 +87,28 @@ enum PenEventKind {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Update {
     pub redraw: bool,
+    /// The ink or its layout changed, so the page needs saving.
+    pub modified: bool,
+}
+
+impl Update {
+    pub fn merge(&mut self, other: Update) {
+        self.redraw |= other.redraw;
+        self.modified |= other.modified;
+    }
 }
 
 impl From<WidgetFlags> for Update {
     fn from(flags: WidgetFlags) -> Self {
         Self {
             redraw: flags.redraw,
+            modified: flags.store_modified,
         }
     }
 }
+
+/// Room left of and above the page, in widget pixels, when panned to its edge.
+const VIEW_GUTTER: f64 = 24.0;
 
 /// Owns the rnote engine instance behind SnoteS' own interface.
 pub struct InkEngine {
@@ -123,6 +137,15 @@ impl InkEngine {
         let mut inner = Engine::default();
         let config = EngineConfigShared::from(EngineConfig::default());
         let _ = inner.install_config(&config, None);
+        {
+            // The canvas draws the page and its slides itself; the engine only
+            // draws ink, on a transparent background.
+            let doc = &mut inner.document.config;
+            doc.background.color = rnote_compose::Color::TRANSPARENT;
+            doc.background.pattern = PatternStyle::None;
+            doc.format.show_borders = false;
+            doc.format.show_origin_indicator = false;
+        }
         Self {
             inner,
             config,
@@ -194,9 +217,24 @@ impl InkEngine {
 
     /// Move the view so the content follows a drag of (dx, dy) widget pixels.
     pub fn pan_by(&mut self, dx: f64, dy: f64) -> Update {
-        let offset = self.inner.camera.offset() - nalgebra::vector![dx, dy];
+        let offset = Self::clamp_offset(self.inner.camera.offset() - nalgebra::vector![dx, dy]);
         let flags = self.inner.camera_set_offset_expand(offset)
             | self.inner.update_rendering_current_viewport();
+        flags.into()
+    }
+
+    /// The page cannot be panned past its left and top edge.
+    fn clamp_offset(offset: nalgebra::Vector2<f64>) -> nalgebra::Vector2<f64> {
+        nalgebra::vector![offset.x.max(-VIEW_GUTTER), offset.y.max(-VIEW_GUTTER)]
+    }
+
+    /// Show the page's top-left corner at zoom 1.
+    pub fn reset_view(&mut self) -> Update {
+        let mut flags = self.inner.camera.zoom_to(1.0);
+        flags |= self
+            .inner
+            .camera_set_offset_expand(nalgebra::vector![-VIEW_GUTTER, -VIEW_GUTTER]);
+        flags |= self.inner.update_rendering_current_viewport();
         flags.into()
     }
 
@@ -209,7 +247,7 @@ impl InkEngine {
         let zoom = self.inner.camera.total_zoom();
         flags |= self
             .inner
-            .camera_set_offset_expand(doc_point * zoom - focus);
+            .camera_set_offset_expand(Self::clamp_offset(doc_point * zoom - focus));
         flags |= self.inner.update_rendering_current_viewport();
         flags.into()
     }
@@ -260,8 +298,16 @@ impl InkEngine {
                 .1;
         }
         let mut update: Update = flags.into();
-        update.redraw |= self.set_tool(self.tool).redraw;
+        update.merge(self.set_tool(self.tool));
         update
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.inner.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.inner.can_redo()
     }
 
     pub fn undo(&mut self, now: Instant) -> Update {
@@ -275,7 +321,7 @@ impl InkEngine {
     /// Number of undo steps available. Stands in for a stroke count in tests,
     /// because the engine's store keys are not public.
     #[cfg(test)]
-    fn undo_depth(&mut self) -> usize {
+    pub fn undo_depth(&mut self) -> usize {
         let now = Instant::now();
         let mut n = 0;
         while self.inner.can_undo() {
@@ -353,7 +399,7 @@ impl InkEngine {
         let mut update = self.send(PenEventKind::Down, sample, tool, now);
         if snappable && !self.snapped {
             if let SnapEvent::Snapped { start } = self.snap.push(sample, now) {
-                update.redraw |= self.begin_snapped_line(start, sample, tool, now).redraw;
+                update.merge(self.begin_snapped_line(start, sample, tool, now));
             }
         }
         update
@@ -403,10 +449,10 @@ impl InkEngine {
         self.snap.reset();
         if self.snapped {
             self.snapped = false;
-            update.redraw |= self.set_tool(self.tool).redraw;
+            update.merge(self.set_tool(self.tool));
             // The snap borrowed the shaper's width and colour.
             if let Some((colour, width)) = self.style {
-                update.redraw |= self.set_pen_style(colour, width).redraw;
+                update.merge(self.set_pen_style(colour, width));
             }
         }
         update
@@ -443,11 +489,11 @@ impl InkEngine {
             pens.shaper_config.smooth_options.stroke_width = width;
         }
         // Cancel still commits the partial brush stroke; take it back out.
-        update.redraw |= self.inner.undo(now).redraw;
-        update.redraw |= self.inner.change_pen_style(PenStyle::Shaper).redraw;
+        update.merge(self.inner.undo(now).into());
+        update.merge(self.inner.change_pen_style(PenStyle::Shaper).into());
         self.snapped = true;
-        update.redraw |= self.send(PenEventKind::Down, start, tool, now).redraw;
-        update.redraw |= self.send(PenEventKind::Down, end, tool, now).redraw;
+        update.merge(self.send(PenEventKind::Down, start, tool, now));
+        update.merge(self.send(PenEventKind::Down, end, tool, now));
         update
     }
 
@@ -743,11 +789,24 @@ mod tests {
         // A viewport smaller than the document, so the offset is not clamped to zero.
         let mut e = InkEngine::new();
         e.set_viewport_size(200.0, 100.0);
+        e.reset_view();
         let start = e.inner.camera.offset().y;
         e.pan_by(0.0, -80.0);
         assert_eq!(e.inner.camera.offset().y, start + 80.0);
         e.pan_by(0.0, 30.0);
         assert_eq!(e.inner.camera.offset().y, start + 50.0);
+    }
+
+    #[test]
+    fn the_page_cannot_be_panned_past_its_left_and_top_edge() {
+        let mut e = active();
+        e.reset_view();
+        e.pan_by(500.0, 500.0);
+        let (ox, oy, _) = e.view();
+        assert_eq!((ox, oy), (-VIEW_GUTTER, -VIEW_GUTTER));
+        e.pan_by(-300.0, 0.0);
+        e.pan_by(300.0, 0.0);
+        assert_eq!(e.view().0, -VIEW_GUTTER);
     }
 
     #[test]

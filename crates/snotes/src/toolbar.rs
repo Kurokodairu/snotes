@@ -135,5 +135,68 @@ pub fn build(canvas: &Canvas) -> gtk4::Widget {
     bar.append(&undo);
     bar.append(&redo);
 
+    bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+    let import = gtk4::Button::with_label("Import PDF…");
+    import.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |b| choose(b, false, canvas.clone())
+    ));
+    let open = gtk4::Button::with_label("Open page…");
+    open.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |b| choose(b, true, canvas.clone())
+    ));
+    bar.append(&import);
+    bar.append(&open);
+
+    let status = gtk4::Label::new(None);
+    status.set_hexpand(true);
+    status.set_halign(gtk4::Align::End);
+    status.set_ellipsize(gtk4::pango::EllipsizeMode::Start);
+    status.add_css_class("dim-label");
+    canvas.set_status_handler(glib::clone!(
+        #[weak]
+        status,
+        move |message| status.set_text(message)
+    ));
+    bar.append(&status);
+
     bar.upcast()
+}
+
+/// Ask for a PDF to import, or a page folder to open.
+fn choose(button: &gtk4::Button, open_folder: bool, canvas: Canvas) {
+    let dialog = gtk4::FileDialog::new();
+    let window = button.root().and_downcast::<gtk4::Window>();
+    if open_folder {
+        dialog.set_title("Open a page folder");
+        dialog.select_folder(
+            window.as_ref(),
+            gtk4::gio::Cancellable::NONE,
+            move |result| {
+                if let Some(path) = result.ok().and_then(|f| f.path()) {
+                    canvas.open_page(path);
+                }
+            },
+        );
+    } else {
+        dialog.set_title("Import a lecture PDF");
+        let filter = gtk4::FileFilter::new();
+        filter.add_mime_type("application/pdf");
+        filter.set_name(Some("PDF"));
+        let filters = gtk4::gio::ListStore::new::<gtk4::FileFilter>();
+        filters.append(&filter);
+        dialog.set_filters(Some(&filters));
+        dialog.open(
+            window.as_ref(),
+            gtk4::gio::Cancellable::NONE,
+            move |result| {
+                if let Some(path) = result.ok().and_then(|f| f.path()) {
+                    canvas.import_pdf(path);
+                }
+            },
+        );
+    }
 }
