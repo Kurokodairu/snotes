@@ -2,9 +2,10 @@
 //! engine out. Phase 0 spike, no page/row model yet.
 
 use crate::engine::{PenSample, PenTool, Rgba, Tool, Update};
+use crate::rows::{self, GrowthStep, Rows};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use gtk4::{gdk, glib, graphene, Native};
+use gtk4::{gdk, glib, graphene, gsk, Native};
 use std::time::{Duration, Instant};
 
 glib::wrapper! {
@@ -25,6 +26,34 @@ impl Canvas {
 
     pub fn set_pen_style(&self, colour: Rgba, width: f64) {
         let update = self.imp().engine.borrow_mut().set_pen_style(colour, width);
+        self.apply(update);
+    }
+
+    /// Spike: choose how much a row grows when a stroke ends in its band.
+    pub fn set_growth(&self, step: GrowthStep) {
+        self.imp().step.set(step);
+        self.queue_draw();
+    }
+
+    /// Spike: grow the row whose band the last ink stroke ended in.
+    fn grow_after_stroke(&self) {
+        let imp = self.imp();
+        let Some((_, y)) = imp.engine.borrow_mut().take_stroke_end() else {
+            return;
+        };
+        let delta = imp.step.get().px();
+        let mut rows = imp.rows.borrow_mut();
+        let Some(i) = rows.band_at(y).filter(|_| delta > 0.0) else {
+            return;
+        };
+        let boundary = rows.bottom(i);
+        rows.grow(i, delta);
+        imp.grown.set(imp.grown.get() + 1);
+        drop(rows);
+        let update = imp
+            .engine
+            .borrow_mut()
+            .insert_vertical_space(boundary, delta, Instant::now());
         self.apply(update);
     }
 
@@ -93,6 +122,9 @@ mod imp {
         /// Last cumulative drag offset / pinch scale, to turn them into deltas.
         pub(super) drag_last: Cell<(f64, f64)>,
         pub(super) zoom_last: Cell<f64>,
+        pub(super) rows: RefCell<Rows>,
+        pub(super) step: Cell<GrowthStep>,
+        pub(super) grown: Cell<u32>,
     }
 
     #[glib::object_subclass]
@@ -196,11 +228,57 @@ mod imp {
             if let Err(e) = self.engine.borrow().draw(snapshot, w, h) {
                 eprintln!("snapshot failed: {e}");
             }
+            self.draw_rows(snapshot);
             snapshot.pop();
         }
     }
 
     impl Canvas {
+        /// Spike overlay: placeholder slides, growth bands and a status line.
+        fn draw_rows(&self, snapshot: &gtk4::Snapshot) {
+            let (ox, oy, zoom) = self.engine.borrow().view();
+            let rows = self.rows.borrow();
+            let rect = |x: f64, y: f64, w: f64, h: f64| {
+                graphene::Rect::new(x as f32, y as f32, w as f32, h as f32)
+            };
+            let slide = gdk::RGBA::new(0.45, 0.45, 0.55, 0.14);
+            let edge = gdk::RGBA::new(0.45, 0.45, 0.55, 0.7);
+            let band = gdk::RGBA::new(0.2, 0.65, 0.35, 0.10);
+            let line = gdk::RGBA::new(0.2, 0.4, 0.8, 0.6);
+
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(-ox as f32, -oy as f32));
+            snapshot.scale(zoom as f32, zoom as f32);
+            for i in 0..rows.len() {
+                let top = rows.top(i);
+                let bottom = rows.bottom(i);
+                let slide_rect = rect(rows::SLIDE_X, top + 10.0, rows::SLIDE_W, rows::SLIDE_H);
+                snapshot.append_color(&slide, &slide_rect);
+                snapshot.append_border(
+                    &gsk::RoundedRect::from_rect(slide_rect, 0.0),
+                    &[1.5; 4],
+                    &[edge; 4],
+                );
+                snapshot.append_color(
+                    &band,
+                    &rect(0.0, bottom - rows::BAND_H, rows::PAGE_W, rows::BAND_H),
+                );
+                snapshot.append_color(&line, &rect(0.0, bottom - 1.0, rows::PAGE_W, 1.5));
+            }
+            snapshot.restore();
+
+            let text = format!(
+                "growth: {}   grown {}x   keys: 0 off, 1 fixed 150, 2 fixed 300, 3 25% slide, 4 50% slide",
+                self.step.get().label(),
+                self.grown.get()
+            );
+            let layout = self.obj().create_pango_layout(Some(&text));
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(12.0, 8.0));
+            snapshot.append_layout(&layout, &gdk::RGBA::new(0.1, 0.3, 0.7, 1.0));
+            snapshot.restore();
+        }
+
         fn handle_event(&self, event: &gdk::Event) -> glib::Propagation {
             let now = Instant::now();
             let stylus = event.device_tool().is_some();
@@ -268,6 +346,7 @@ mod imp {
             }
             self.pen_state.set(state);
             self.obj().apply(update);
+            self.obj().grow_after_stroke();
             glib::Propagation::Stop
         }
 

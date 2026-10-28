@@ -2,6 +2,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 mod engine;
+mod rows;
 mod snap;
 
 #[cfg(feature = "gui")]
@@ -12,6 +13,8 @@ mod toolbar;
 #[cfg(feature = "gui")]
 fn main() -> gtk4::glib::ExitCode {
     use gtk4::prelude::*;
+    use gtk4::{gdk, glib};
+    use rows::GrowthStep;
 
     let app = gtk4::Application::builder()
         .application_id("dev.snotes.Spike")
@@ -28,6 +31,26 @@ fn main() -> gtk4::glib::ExitCode {
             .default_height(700)
             .child(&layout)
             .build();
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(glib::clone!(
+            #[weak]
+            canvas,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, _| {
+                let step = match key {
+                    gdk::Key::_0 => GrowthStep::Off,
+                    gdk::Key::_1 => GrowthStep::Fixed(150.0),
+                    gdk::Key::_2 => GrowthStep::Fixed(300.0),
+                    gdk::Key::_3 => GrowthStep::SlideFraction(0.25),
+                    gdk::Key::_4 => GrowthStep::SlideFraction(0.5),
+                    _ => return glib::Propagation::Proceed,
+                };
+                canvas.set_growth(step);
+                glib::Propagation::Stop
+            }
+        ));
+        window.add_controller(keys);
         window.present();
     });
     app.run()
