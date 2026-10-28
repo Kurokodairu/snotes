@@ -3916,6 +3916,9 @@ dependencies = [
  "nalgebra 0.34.2",
  "rnote-compose",
  "rnote-engine",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

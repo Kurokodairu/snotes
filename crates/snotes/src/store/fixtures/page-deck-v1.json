@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "kind": "deck",
+  "deck": { "file": "slides.pdf", "sha256": "abc123", "pages": 3 },
+  "rows": [
+    { "slide": 1, "extra_height": 0.0 },
+    { "slide": 2, "extra_height": 300.0 },
+    { "slide": 3, "extra_height": 150.0 }
+  ]
+}

@@ -4,6 +4,7 @@
 mod engine;
 mod rows;
 mod snap;
+mod store;
 
 #[cfg(feature = "gui")]
 mod canvas;

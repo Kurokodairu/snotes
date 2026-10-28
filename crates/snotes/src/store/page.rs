@@ -1,0 +1,124 @@
+//! `page.json`: layout only. Deck pages list rows, free pages list objects.
+
+use super::{non_negative, positive, read_versioned, StoreError, SCHEMA};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageFile {
+    pub schema: u32,
+    #[serde(flatten)]
+    pub body: PageBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PageBody {
+    Deck { deck: DeckRef, rows: Vec<RowSpec> },
+    Free { objects: Vec<Object> },
+}
+
+/// The imported PDF, stored as `file` next to `page.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeckRef {
+    pub file: String,
+    /// Checked on open to notice a replaced or damaged PDF.
+    pub sha256: String,
+    pub pages: u32,
+}
+
+/// One row: a slide plus extra writing height. Heights are derived, never stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowSpec {
+    /// 1-based slide number in the deck.
+    pub slide: u32,
+    pub extra_height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Object {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: ObjectKind,
+    /// Path inside the page folder, e.g. `assets/ab12.png`.
+    pub asset: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectKind {
+    Image,
+    PdfPage,
+}
+
+impl PageFile {
+    pub fn new_deck(deck: DeckRef) -> Self {
+        let rows = (1..=deck.pages)
+            .map(|slide| RowSpec {
+                slide,
+                extra_height: 0.0,
+            })
+            .collect();
+        Self {
+            schema: SCHEMA,
+            body: PageBody::Deck { deck, rows },
+        }
+    }
+
+    pub fn new_free() -> Self {
+        Self {
+            schema: SCHEMA,
+            body: PageBody::Free {
+                objects: Vec::new(),
+            },
+        }
+    }
+
+    /// Format rules: slides exist and are unique, nothing sits left of x = 0.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        let bad = |msg: String| Err(StoreError::Invalid(msg));
+        match &self.body {
+            PageBody::Deck { deck, rows } => {
+                let mut seen = HashSet::new();
+                for row in rows {
+                    if row.slide == 0 || row.slide > deck.pages {
+                        return bad(format!(
+                            "row slide {} outside deck of {} pages",
+                            row.slide, deck.pages
+                        ));
+                    }
+                    if !seen.insert(row.slide) {
+                        return bad(format!("slide {} appears in two rows", row.slide));
+                    }
+                    if !non_negative(row.extra_height) {
+                        return bad(format!("row {} has negative extra_height", row.slide));
+                    }
+                }
+            }
+            PageBody::Free { objects } => {
+                let mut seen = HashSet::new();
+                for o in objects {
+                    if !seen.insert(o.id.as_str()) {
+                        return bad(format!("duplicate object id {}", o.id));
+                    }
+                    if !non_negative(o.x) {
+                        return bad(format!("object {} is left of the page edge", o.id));
+                    }
+                    if !(positive(o.w) && positive(o.h)) {
+                        return bad(format!("object {} has no size", o.id));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn load(path: &Path) -> Result<PageFile, StoreError> {
+    read_versioned(path)
+}
