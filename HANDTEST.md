@@ -40,8 +40,8 @@ to try it on a copy of your notes).
 
 ## Look and layout (style.css)
 
-- [ ] Toolbar: top row (sidebar, undo, redo, zoom, File menu) and tool row fit at 1200 px without scrolling.
+- [ ] One toolbar: sidebar, tools, colours, width, undo, redo, fit, status and the File menu fit at 1200 px without scrolling.
 - [ ] Tap every top-row and tool button with the pen and with a finger; none is hard to hit.
-- [ ] File menu (☰): Import PDF, New exercise page, Paste image, Open page folder, Export PDF all work.
+- [ ] File menu (☰): Zoom in and out, Import PDF, New exercise page, Paste image, Open page folder, Export PDF all work.
 - [ ] Sidebar: notebook names are readable, each notebook has its own stripe colour, selected section and page share one tint.
 - [ ] The ⋯ and ≡ controls are visible but quiet, and still work by touch.

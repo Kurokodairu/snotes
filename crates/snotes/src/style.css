@@ -23,14 +23,14 @@
 /* 40 px is big enough to hit with a pen or a finger. */
 .snotes-topbar button, .snotes-tools button,
 .snotes-topbar menubutton > button, .snotes-tools menubutton > button {
-  min-width: 40px; min-height: 40px; padding: 0 10px;
+  min-width: 38px; min-height: 40px; padding: 0 6px;
   border-radius: 8px;
 }
 .snotes-tools button.tool, .snotes-topbar button, .snotes-tools menubutton > button {
   background: transparent; background-image: none; box-shadow: none;
   border-radius: 8px; border: none;
 }
-.snotes-tools button.tool { padding: 0 14px; font-weight: 500; }
+.snotes-tools button.tool { padding: 0 7px; font-weight: 500; }
 .snotes-tools button.tool:hover, .snotes-topbar button:hover {
   background: alpha(currentColor, 0.08);
 }
@@ -44,7 +44,7 @@
 
 /* Colour dots. */
 .snotes-tools button.swatch, .snotes-tools button.swatch:hover {
-  min-width: 28px; min-height: 28px; padding: 0; margin: 6px 3px;
+  min-width: 26px; min-height: 26px; padding: 0; margin: 6px 1px;
   border-radius: 999px; border: 3px solid transparent;
   box-shadow: none;
 }

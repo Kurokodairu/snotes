@@ -57,33 +57,20 @@ pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widg
     top.append(&redo);
     top.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
 
-    let zoom_out = icon_button("zoom-out-symbolic", "Zoom out (Ctrl+-)");
-    let zoom_in = icon_button("zoom-in-symbolic", "Zoom in (Ctrl++)");
     let fit = icon_button(
         "zoom-fit-best-symbolic",
         "Fit the page to the window width (Ctrl+0)",
     );
-    zoom_out.connect_clicked(glib::clone!(
-        #[weak]
-        canvas,
-        move |_| canvas.zoom_step(0.8)
-    ));
-    zoom_in.connect_clicked(glib::clone!(
-        #[weak]
-        canvas,
-        move |_| canvas.zoom_step(1.25)
-    ));
     fit.connect_clicked(glib::clone!(
         #[weak]
         canvas,
         move |_| canvas.fit_view()
     ));
-    top.append(&zoom_out);
-    top.append(&zoom_in);
     top.append(&fit);
 
     let status = gtk4::Label::new(None);
     status.set_hexpand(true);
+    status.set_max_width_chars(14);
     status.set_halign(gtk4::Align::End);
     status.set_ellipsize(gtk4::pango::EllipsizeMode::Start);
     status.add_css_class("dim-label");
@@ -116,6 +103,22 @@ pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widg
         });
         items.append(&item);
     };
+    entry(
+        "Zoom in",
+        Box::new(glib::clone!(
+            #[weak]
+            canvas,
+            move || canvas.zoom_step(1.25)
+        )),
+    );
+    entry(
+        "Zoom out",
+        Box::new(glib::clone!(
+            #[weak]
+            canvas,
+            move || canvas.zoom_step(0.8)
+        )),
+    );
     entry(
         "Import PDF…",
         Box::new(glib::clone!(
@@ -255,7 +258,7 @@ pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widg
 
     let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.5, 20.0, 0.5);
     scale.set_value(DEFAULT_WIDTH);
-    scale.set_width_request(140);
+    scale.set_width_request(90);
     scale.set_valign(gtk4::Align::Center);
     scale.set_margin_start(8);
     scale.set_tooltip_text(Some("Pen width"));
@@ -268,17 +271,38 @@ pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widg
     }
     bar.append(&scale);
 
-    // The tool row can be wider than a small window: scroll it sideways
+    // One bar: sidebar toggle, tools and colours, then undo, zoom, status and
+    // the File menu. It can be wider than a small window: scroll it sideways
     // instead of letting it force the window wider.
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    row.add_css_class("snotes-tools");
+    let take = |from: &gtk4::Box| {
+        let mut children = Vec::new();
+        let mut next = from.first_child();
+        while let Some(child) = next {
+            next = child.next_sibling();
+            children.push(child);
+        }
+        for child in &children {
+            from.remove(child);
+        }
+        children
+    };
+    let top_items = take(&top);
+    let (lead, rest) = top_items.split_at(2);
+    for w in lead.iter().chain(take(&bar).iter()) {
+        row.append(w);
+    }
+    row.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+    for w in rest {
+        row.append(w);
+    }
+
     let scroller = gtk4::ScrolledWindow::new();
     scroller.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
     scroller.set_propagate_natural_height(true);
-    scroller.set_child(Some(&bar));
-
-    let both = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    both.append(&top);
-    both.append(&scroller);
-    both.upcast()
+    scroller.set_child(Some(&row));
+    scroller.upcast()
 }
 
 /// Ask for a PDF to import (used by the sidebar's New page menu).
