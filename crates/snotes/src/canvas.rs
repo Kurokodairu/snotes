@@ -8,13 +8,15 @@ use crate::session::{SavePlan, Session};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, gio, glib, graphene, gsk, Native};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod free;
 
 type StatusHandler = Box<dyn Fn(&str)>;
 type ToolHandler = Box<dyn Fn(bool)>;
+type PageProvider = Box<dyn Fn(&str) -> Result<PathBuf, String>>;
+type OpenedHandler = Box<dyn Fn(&Path)>;
 
 /// A page that has been loaded, whichever kind it is.
 enum Opened {
@@ -87,7 +89,6 @@ impl Canvas {
         self.apply(update);
     }
 
-    /// Called with a short message about what is happening to the page.
     /// Fit `content` document units to the window width (or show the page at
     /// zoom 1 before the window has a size).
     fn fit_update(&self, engine: &mut InkEngine, content: f64) -> Update {
@@ -120,6 +121,7 @@ impl Canvas {
         );
     }
 
+    /// Called with a short message about what is happening to the page.
     pub fn set_status_handler(&self, handler: impl Fn(&str) + 'static) {
         *self.imp().status.borrow_mut() = Some(Box::new(handler));
     }
@@ -130,32 +132,37 @@ impl Canvas {
         }
     }
 
-    /// Where imported pages go: `$SNOTES_ROOT`, else `~/Documents/SnoteS`.
-    fn root() -> PathBuf {
-        std::env::var_os("SNOTES_ROOT")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Documents/SnoteS")))
-            .unwrap_or_else(|| PathBuf::from("SnoteS"))
+    /// Decides where a new page goes: given a name, the folder to create it
+    /// in (inside the selected section), or why that is not possible.
+    pub fn set_page_provider(&self, provider: impl Fn(&str) -> Result<PathBuf, String> + 'static) {
+        *self.imp().page_provider.borrow_mut() = Some(Box::new(provider));
     }
 
-    /// Import a lecture PDF as a new deck page and open it.
-    pub fn import_pdf(&self, pdf_path: PathBuf) {
-        let stem = pdf_path
-            .file_stem()
-            .map_or_else(|| "lecture".into(), |s| s.to_string_lossy().into_owned());
-        let date = glib::DateTime::now_local()
+    /// Called with the folder of every page that has been opened.
+    pub fn set_page_opened_handler(&self, handler: impl Fn(&Path) + 'static) {
+        *self.imp().page_opened.borrow_mut() = Some(Box::new(handler));
+    }
+
+    fn new_page_dir(&self, name: &str) -> Option<PathBuf> {
+        let dir = match self.imp().page_provider.borrow().as_ref() {
+            Some(provider) => provider(name),
+            None => Err("no library to put the page in".to_string()),
+        };
+        dir.map_err(|e| self.status(&format!("Cannot create a page: {e}")))
             .ok()
-            .and_then(|d| d.format("%Y-%m-%d").ok())
-            .map_or_else(String::new, |d| d.to_string());
-        let section = Self::root().join("Inbox").join("Lectures");
-        let mut dir = section.join(format!("{date}-{stem}"));
-        let mut n = 2;
-        while dir.exists() {
-            dir = section.join(format!("{date}-{stem}-{n}"));
-            n += 1;
-        }
+    }
+
+    /// Import a lecture PDF as a new deck page in the selected section and
+    /// open it. The page is titled after the file.
+    pub fn import_pdf(&self, pdf_path: PathBuf) {
+        let title = pdf_path
+            .file_stem()
+            .map_or_else(|| "Lecture".into(), |s| s.to_string_lossy().into_owned());
+        let Some(dir) = self.new_page_dir(&title) else {
+            return;
+        };
         self.status("Importing…");
-        self.start_session(move || Session::import(&pdf_path, &dir, None).map(Opened::Deck));
+        self.start_session(move || Session::import(&pdf_path, &dir, Some(title)).map(Opened::Deck));
     }
 
     /// Open an existing page folder.
@@ -164,21 +171,74 @@ impl Canvas {
         self.start_session(move || open_any(&dir));
     }
 
-    /// Create an empty free page (for exercises) and open it.
+    /// Create an empty free page (for exercises) in the selected section and
+    /// open it.
     pub fn new_exercise_page(&self) {
-        let date = glib::DateTime::now_local()
-            .ok()
-            .and_then(|d| d.format("%Y-%m-%d").ok())
-            .map_or_else(String::new, |d| d.to_string());
-        let section = Self::root().join("Inbox").join("Exercises");
-        let mut dir = section.join(format!("{date}-exercise"));
-        let mut n = 2;
-        while dir.exists() {
-            dir = section.join(format!("{date}-exercise-{n}"));
-            n += 1;
-        }
+        let Some(dir) = self.new_page_dir("Exercise") else {
+            return;
+        };
         self.status("Creating page…");
-        self.start_session(move || FreeSession::create(&dir, None).map(Opened::Free));
+        self.start_session(move || {
+            FreeSession::create(&dir, Some("Exercise".into())).map(Opened::Free)
+        });
+    }
+
+    /// Folder of the open page.
+    pub fn page_path(&self) -> Option<PathBuf> {
+        let imp = self.imp();
+        if let Some(s) = imp.session.borrow().as_ref() {
+            return Some(s.path().to_path_buf());
+        }
+        imp.free.borrow().as_ref().map(|f| f.path().to_path_buf())
+    }
+
+    /// The open page was renamed on disk: later saves must keep its title.
+    pub fn page_renamed(&self, page: &Path, title: &str) {
+        let imp = self.imp();
+        if let Some(s) = imp
+            .session
+            .borrow_mut()
+            .as_mut()
+            .filter(|s| s.path() == page)
+        {
+            s.set_title(Some(title.to_string()));
+        }
+        if let Some(f) = imp.free.borrow_mut().as_mut().filter(|f| f.path() == page) {
+            f.set_title(Some(title.to_string()));
+        }
+    }
+
+    /// Close the open page (after it was deleted): flush it, then show the
+    /// empty canvas.
+    pub fn close_page(&self) {
+        self.save_blocking();
+        let imp = self.imp();
+        *imp.session.borrow_mut() = None;
+        *imp.free.borrow_mut() = None;
+        imp.slides.borrow_mut().clear();
+        imp.slide_requested.borrow_mut().clear();
+        imp.image_textures.borrow_mut().clear();
+        imp.selected.borrow_mut().take();
+        imp.drag.borrow_mut().take();
+        imp.generation.set(imp.generation.get() + 1);
+        imp.dirty.set(false);
+        let update = {
+            let mut engine = imp.engine.borrow_mut();
+            let mut update = engine.import_strokes(&[], &[]);
+            update.merge(engine.reset_view());
+            update
+        };
+        self.apply(update);
+        self.status("");
+        self.queue_draw();
+    }
+
+    fn page_opened(&self) {
+        if let (Some(path), Some(handler)) =
+            (self.page_path(), self.imp().page_opened.borrow().as_ref())
+        {
+            handler(&path);
+        }
     }
 
     /// Run the slow part (reading and parsing the PDF) off the main thread.
@@ -228,6 +288,7 @@ impl Canvas {
         self.apply(update);
         self.status(&format!("{name} — saved"));
         self.queue_draw();
+        self.page_opened();
     }
 
     /// A stroke ended in a row's growth band: grow it by one step.
@@ -569,6 +630,8 @@ mod imp {
         pub(super) saving: Cell<bool>,
         pub(super) save_timer: RefCell<Option<glib::SourceId>>,
         pub(super) status: RefCell<Option<StatusHandler>>,
+        pub(super) page_provider: RefCell<Option<PageProvider>>,
+        pub(super) page_opened: RefCell<Option<OpenedHandler>>,
     }
 
     #[glib::object_subclass]
@@ -1032,8 +1095,10 @@ mod screenshot {
     fn screenshot_of_the_canvas() {
         gtk4::init().unwrap();
         let root = std::env::temp_dir().join(format!("snotes-shot-{}", std::process::id()));
-        std::env::set_var("SNOTES_ROOT", &root);
         let canvas = Canvas::new();
+        let section = root.join("nb/sec");
+        std::fs::create_dir_all(&section).unwrap();
+        canvas.set_page_provider(move |name| Ok(section.join(name)));
         let window = gtk4::Window::builder()
             .default_width(1440)
             .default_height(900)

@@ -54,6 +54,7 @@ impl Canvas {
         self.apply(update);
         self.status_saved();
         self.queue_draw();
+        self.page_opened();
     }
 
     /// With the Image tool, a click selects the image under the pen and a drag

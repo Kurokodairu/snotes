@@ -10,12 +10,26 @@ mod library;
 mod pipeline_tests;
 mod session;
 mod snap;
+mod state;
 mod store;
 
 #[cfg(feature = "gui")]
 mod canvas;
 #[cfg(feature = "gui")]
+mod sidebar;
+#[cfg(feature = "gui")]
 mod toolbar;
+
+/// The library folder: `$SNOTES_ROOT`, else `~/Documents/SnoteS`.
+#[cfg(feature = "gui")]
+fn library_root() -> std::path::PathBuf {
+    std::env::var_os("SNOTES_ROOT")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Documents/SnoteS"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("SnoteS"))
+}
 
 #[cfg(feature = "gui")]
 fn main() -> gtk4::glib::ExitCode {
@@ -40,20 +54,31 @@ fn main() -> gtk4::glib::ExitCode {
             return;
         }
         let canvas = canvas::Canvas::new();
+        let sidebar = sidebar::Sidebar::new(library::Library::new(library_root()), &canvas);
         let layout = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        layout.append(&toolbar::build(&canvas));
-        layout.append(&canvas);
+        layout.append(&toolbar::build(&canvas, {
+            let sidebar = sidebar.clone();
+            move || sidebar.toggle()
+        }));
+        let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        body.append(sidebar.widget());
+        body.append(&canvas);
+        layout.append(&body);
+        layout.append(sidebar.toast_widget());
         let window = gtk4::ApplicationWindow::builder()
             .application(app)
-            .title("SnoteS spike")
-            .default_width(1000)
-            .default_height(700)
+            .title("SnoteS")
+            .default_width(1200)
+            .default_height(750)
             .child(&layout)
             .build();
+        sidebar.watch_window(window.upcast_ref());
         let keys = gtk4::EventControllerKey::new();
         keys.connect_key_pressed(glib::clone!(
             #[weak]
             canvas,
+            #[strong]
+            sidebar,
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_, key, _, modifiers| {
@@ -61,6 +86,7 @@ fn main() -> gtk4::glib::ExitCode {
                 let ctrl = modifiers.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
                 let shift = modifiers.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
                 match key {
+                    Key::b | Key::B if ctrl => sidebar.toggle(),
                     Key::v | Key::V if ctrl => canvas.paste_image(true),
                     Key::z | Key::Z if ctrl && shift => canvas.redo(),
                     Key::z | Key::Z if ctrl => canvas.undo(),
@@ -86,18 +112,9 @@ fn main() -> gtk4::glib::ExitCode {
             }
         ));
         window.present();
-        // `snotes lecture.pdf` imports it; `snotes <page folder>` opens that page.
-        if let Some(arg) = std::env::args_os().nth(1) {
-            let path = std::path::PathBuf::from(arg);
-            if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-            {
-                canvas.import_pdf(path);
-            } else {
-                canvas.open_page(path);
-            }
-        }
+        // `snotes lecture.pdf` imports it into the selected section;
+        // `snotes <page folder>` opens that page; else the last page opens.
+        sidebar.start(std::env::args_os().nth(1).map(std::path::PathBuf::from));
     });
     // Arguments are handled in `connect_activate`; GIO must not treat them as files.
     app.run_with_args::<&str>(&[])

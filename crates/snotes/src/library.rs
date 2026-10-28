@@ -121,6 +121,18 @@ pub fn slug(name: &str) -> String {
     }
 }
 
+/// The order after dragging `from` onto `to`: it takes the place of `to`, the
+/// ones in between shift by one. `None` if either is not in the list.
+pub fn move_id(mut ids: Vec<String>, from: &str, to: &str) -> Option<Vec<String>> {
+    let (a, b) = (
+        ids.iter().position(|i| i == from)?,
+        ids.iter().position(|i| i == to)?,
+    );
+    let id = ids.remove(a);
+    ids.insert(b, id);
+    Some(ids)
+}
+
 /// `base`, or `base-2`, `base-3`... whichever is free in `parent`.
 pub fn unique_id(parent: &Path, base: &str) -> String {
     if !parent.join(base).exists() {
@@ -1447,5 +1459,34 @@ mod tests {
         fs::write(p.join("ink/row-0001.json"), b"{}").unwrap();
         l.lib.rename_page(&p, "Renamed").unwrap();
         assert_eq!(fs::read(p.join("ink/row-0001.json")).unwrap(), b"{}");
+    }
+
+    // ---- dragging in the sidebar ------------------------------------------
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn dragging_down_puts_the_item_after_the_target() {
+        assert_eq!(
+            move_id(ids(&["a", "b", "c", "d"]), "a", "c"),
+            Some(ids(&["b", "c", "a", "d"]))
+        );
+    }
+
+    #[test]
+    fn dragging_up_puts_the_item_before_the_target() {
+        assert_eq!(
+            move_id(ids(&["a", "b", "c", "d"]), "d", "b"),
+            Some(ids(&["a", "d", "b", "c"]))
+        );
+    }
+
+    #[test]
+    fn neighbours_swap_and_unknown_ids_change_nothing() {
+        assert_eq!(move_id(ids(&["a", "b"]), "a", "b"), Some(ids(&["b", "a"])));
+        assert_eq!(move_id(ids(&["a", "b"]), "a", "zzz"), None);
+        assert_eq!(move_id(ids(&["a", "b"]), "zzz", "a"), None);
     }
 }

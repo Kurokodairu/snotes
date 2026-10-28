@@ -150,6 +150,16 @@ fn positive(v: f64) -> bool {
     v.is_finite() && v > 0.0
 }
 
+/// Read any versioned JSON file (used for files that are not part of a page).
+pub fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, StoreError> {
+    read_versioned(path)
+}
+
+/// Write any JSON file atomically.
+pub fn save_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
+    fsio::write_json_atomic(path, value)
+}
+
 /// Read a JSON file, check its schema, migrate it to [`SCHEMA`] and parse it.
 fn read_versioned<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, StoreError> {
     let text = std::fs::read_to_string(path)?;

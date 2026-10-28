@@ -26,7 +26,7 @@ const CSS: &str = "
 .swatch { font-size: 28px; }
 ";
 
-pub fn build(canvas: &Canvas) -> gtk4::Widget {
+pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widget {
     if let Some(display) = gdk::Display::default() {
         let provider = gtk4::CssProvider::new();
         provider.load_from_string(CSS);
@@ -43,6 +43,12 @@ pub fn build(canvas: &Canvas) -> gtk4::Widget {
     bar.set_margin_end(6);
     bar.set_margin_top(4);
     bar.set_margin_bottom(4);
+
+    let sidebar = gtk4::Button::with_label("☰");
+    sidebar.set_tooltip_text(Some("Show or hide the sidebar (Ctrl+B)"));
+    sidebar.connect_clicked(move |_| toggle_sidebar());
+    bar.append(&sidebar);
+    bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
 
     let colour = Rc::new(Cell::new(PRESETS[0].1));
     let width = Rc::new(Cell::new(DEFAULT_WIDTH));
@@ -232,7 +238,18 @@ pub fn build(canvas: &Canvas) -> gtk4::Widget {
     ));
     bar.append(&status);
 
-    bar.upcast()
+    // The bar is wider than a small window: scroll it sideways instead of
+    // letting it force the window wider.
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_child(Some(&bar));
+    scroller.upcast()
+}
+
+/// Ask for a PDF to import (used by the sidebar's New page menu).
+pub fn choose_pdf(button: &gtk4::Button, canvas: Canvas) {
+    choose(button, false, canvas);
 }
 
 /// Ask for a PDF to import, or a page folder to open.
