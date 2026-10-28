@@ -2,6 +2,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 mod engine;
+mod export;
 mod layout;
 #[cfg(test)]
 mod pipeline_tests;

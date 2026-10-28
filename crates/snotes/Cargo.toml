@@ -9,6 +9,10 @@ license.workspace = true
 rnote-engine = { git = "https://github.com/flxzt/rnote", tag = "v0.14.2" }
 rnote-compose = { git = "https://github.com/flxzt/rnote", tag = "v0.14.2" }
 nalgebra = "0.34"
+# Already used by rnote-engine; direct for PDF export (cairo's PDF surface).
+cairo-rs = { version = "0.21", features = ["pdf"] }
+piet = "0.8"
+piet-cairo = "0.8"
 # Same revision as rnote-engine v0.14.2 uses, so Cargo resolves a single copy.
 hayro = { git = "https://github.com/LaurenzV/hayro", rev = "56c62b2a25232d5407af8efe819c49ad46605979" }
 serde = { version = "1.0", features = ["derive"] }

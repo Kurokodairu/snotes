@@ -14,6 +14,7 @@ use rnote_compose::{Color, PenPath, Style};
 use rnote_engine::store::chrono_comp::StrokeLayer;
 use rnote_engine::store::StrokeKey;
 use rnote_engine::strokes::{BrushStroke, Stroke};
+use rnote_engine::Drawable;
 use serde_json::json;
 use slotmap::{SecondaryMap, SlotMap};
 use std::sync::Arc;
@@ -83,6 +84,44 @@ fn shape_points(shape: &Shape) -> Option<Vec<[f64; 3]>> {
         ),
         _ => None,
     }
+}
+
+/// The rnote stroke for a plain point list: a brush stroke in the smooth style.
+fn to_rnote(s: &InkStroke) -> Option<Stroke> {
+    let elements = s
+        .points
+        .iter()
+        .map(|p| Element::new(na::vector![p[0], p[1]], p[2]));
+    let path = PenPath::try_from_elements(elements)?;
+    let options = SmoothOptions {
+        stroke_width: s.width,
+        stroke_color: Some(Color::new(
+            f64::from(s.colour[0]),
+            f64::from(s.colour[1]),
+            f64::from(s.colour[2]),
+            f64::from(s.colour[3]),
+        )),
+        ..SmoothOptions::default()
+    };
+    Some(Stroke::BrushStroke(BrushStroke::from_penpath(
+        path,
+        Style::Smooth(options),
+    )))
+}
+
+/// Draw strokes into a cairo context in page units, with rnote's own brush
+/// renderer so exported ink matches the canvas. Highlighters go first, below
+/// the pen, as on the canvas.
+pub fn draw_strokes(cr: &cairo::Context, strokes: &[InkStroke]) -> Result<(), String> {
+    let mut cx = piet_cairo::CairoRenderContext::new(cr);
+    for tool in [InkTool::Highlighter, InkTool::Pen] {
+        for s in strokes.iter().filter(|s| s.tool == tool) {
+            if let Some(stroke) = to_rnote(s) {
+                stroke.draw(&mut cx, 1.0).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl InkEngine {
@@ -163,25 +202,9 @@ impl InkEngine {
             points: vec![[ANCHOR_X, *y, 0.5]],
         });
         for (i, s) in anchors.chain(strokes.iter().cloned()).enumerate() {
-            let elements = s
-                .points
-                .iter()
-                .map(|p| Element::new(na::vector![p[0], p[1]], p[2]));
-            let Some(path) = PenPath::try_from_elements(elements) else {
+            let Some(stroke) = to_rnote(&s) else {
                 continue;
             };
-            let options = SmoothOptions {
-                stroke_width: s.width,
-                stroke_color: Some(Color::new(
-                    f64::from(s.colour[0]),
-                    f64::from(s.colour[1]),
-                    f64::from(s.colour[2]),
-                    f64::from(s.colour[3]),
-                )),
-                ..SmoothOptions::default()
-            };
-            let stroke =
-                Stroke::BrushStroke(BrushStroke::from_penpath(path, Style::Smooth(options)));
             let key = comps.insert(Arc::new(stroke));
             let layer = match s.tool {
                 InkTool::Pen => json!({ "user_layer": 0 }),

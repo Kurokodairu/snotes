@@ -252,6 +252,42 @@ impl Canvas {
         Some(session.plan_save(&strokes))
     }
 
+    /// Name to offer when exporting the open page.
+    pub fn export_name(&self) -> Option<String> {
+        let session = self.imp().session.borrow();
+        let name = session.as_ref()?.path().file_name()?.to_string_lossy();
+        Some(format!("{name}.pdf"))
+    }
+
+    /// Export the open page to a PDF file, off the main thread.
+    pub fn export_pdf(&self, dest: PathBuf) {
+        let imp = self.imp();
+        let (pdf_bytes, layout) = {
+            let session = imp.session.borrow();
+            let Some(session) = session.as_ref() else {
+                self.status("Nothing to export: open a page first");
+                return;
+            };
+            (session.pdf(), session.layout.clone())
+        };
+        let (strokes, _) = imp.engine.borrow().export_strokes();
+        self.status("Exporting…");
+        let obj = self.downgrade();
+        glib::spawn_future_local(async move {
+            let target = dest.clone();
+            let result = gio::spawn_blocking(move || {
+                crate::export::export_pdf(&pdf_bytes, &layout, &strokes, &target)
+            })
+            .await;
+            let Some(obj) = obj.upgrade() else { return };
+            match result {
+                Ok(Ok(())) => obj.status(&format!("Exported {}", dest.display())),
+                Ok(Err(e)) => obj.status(&format!("Export failed: {e}")),
+                Err(_) => obj.status("Export failed: internal error"),
+            }
+        });
+    }
+
     /// Write everything now, for closing the window or switching pages.
     pub fn save_blocking(&self) {
         let imp = self.imp();

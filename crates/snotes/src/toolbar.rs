@@ -148,8 +148,15 @@ pub fn build(canvas: &Canvas) -> gtk4::Widget {
         canvas,
         move |b| choose(b, true, canvas.clone())
     ));
+    let export = gtk4::Button::with_label("Export PDF…");
+    export.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |b| choose_export(b, canvas.clone())
+    ));
     bar.append(&import);
     bar.append(&open);
+    bar.append(&export);
 
     let status = gtk4::Label::new(None);
     status.set_hexpand(true);
@@ -199,4 +206,23 @@ fn choose(button: &gtk4::Button, open_folder: bool, canvas: Canvas) {
             },
         );
     }
+}
+
+/// Ask where to write the PDF.
+fn choose_export(button: &gtk4::Button, canvas: Canvas) {
+    let dialog = gtk4::FileDialog::new();
+    dialog.set_title("Export as PDF");
+    if let Some(name) = canvas.export_name() {
+        dialog.set_initial_name(Some(&name));
+    }
+    let window = button.root().and_downcast::<gtk4::Window>();
+    dialog.save(
+        window.as_ref(),
+        gtk4::gio::Cancellable::NONE,
+        move |result| {
+            if let Some(path) = result.ok().and_then(|f| f.path()) {
+                canvas.export_pdf(path);
+            }
+        },
+    );
 }
