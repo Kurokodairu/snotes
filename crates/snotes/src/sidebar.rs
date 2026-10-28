@@ -1061,3 +1061,107 @@ mod screenshot {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+/// Drives the sidebar's operations on real widgets and checks what happens to
+/// the open page and to the library on disk. Needs a display such as broadway:
+/// `SNOTES_NON_UNIQUE=1 GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 \
+///  cargo test --features gui sidebar_operations -- --ignored`
+#[cfg(test)]
+mod operations {
+    use super::*;
+    use crate::free::FreeSession;
+    use crate::store::PageDir;
+
+    fn spin(ms: u64) {
+        let ctx = glib::MainContext::default();
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < end {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn title(page: &Path) -> Option<String> {
+        PageDir::new(page).load_page().unwrap().title
+    }
+
+    #[test]
+    #[ignore]
+    fn sidebar_operations_keep_the_open_page_and_the_library_in_step() {
+        gtk4::init().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_STATE_HOME", tmp.path().join("state"));
+        let root = tmp.path().join("lib");
+        let lib = Library::new(&root);
+        let nb = lib.create_notebook("FYS230").unwrap();
+        let lectures = lib.create_section(&nb, "Lectures").unwrap();
+        let exercises = lib.create_section(&nb, "Exercises").unwrap();
+        let page = lectures.join("2026-10-12-phasors");
+        FreeSession::create(&page, Some("Phasors".into())).unwrap();
+
+        let canvas = Canvas::new();
+        let sidebar = Sidebar::new(lib, &canvas);
+        let window = gtk4::Window::builder()
+            .default_width(1000)
+            .default_height(700)
+            .child(&canvas)
+            .build();
+        window.present();
+        sidebar.start(Some(page.clone()));
+        spin(1500);
+        assert_eq!(canvas.page_path(), Some(page.clone()), "the page opened");
+        let selected = sidebar.inner.selected.borrow().clone();
+        assert_eq!(selected, (Some("fys230".into()), Some("lectures".into())));
+
+        // Rename while open: the title changes on disk and a later save keeps it.
+        sidebar.rename_page(&page, "Fasorer");
+        spin(800);
+        assert_eq!(title(&page).as_deref(), Some("Fasorer"));
+        canvas.save_blocking();
+        assert_eq!(title(&page).as_deref(), Some("Fasorer"));
+
+        // Move while open: the folder moves and the page is reopened there.
+        sidebar.move_page(&page, &exercises);
+        spin(1500);
+        let moved = exercises.join("2026-10-12-phasors");
+        assert!(!page.exists() && moved.is_dir());
+        assert_eq!(
+            canvas.page_path(),
+            Some(moved.clone()),
+            "reopened at its new place"
+        );
+        assert_eq!(title(&moved).as_deref(), Some("Fasorer"));
+
+        // Delete while open: the canvas closes, the folder is in the trash.
+        sidebar.delete(&moved);
+        spin(1000);
+        assert_eq!(canvas.page_path(), None, "the open page was closed");
+        assert!(!moved.exists());
+        let trash = sidebar.inner.trash.borrow().clone();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].name, "Fasorer");
+        assert!(
+            sidebar.inner.toast.reveals_child(),
+            "the undo toast is shown"
+        );
+
+        // Undo brings it back where it was.
+        sidebar.undo_delete();
+        spin(1000);
+        assert!(moved.is_dir(), "restored");
+        assert!(sidebar.inner.trash.borrow().is_empty());
+        assert_eq!(title(&moved).as_deref(), Some("Fasorer"));
+
+        // New pages go into the selected section, titled and dated.
+        sidebar.select("fys230", "lectures");
+        let dir = sidebar.provide_page_dir("Waves").unwrap();
+        assert_eq!(dir.parent(), Some(lectures.as_path()));
+        assert!(dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-waves"));
+    }
+}
