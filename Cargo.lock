@@ -3913,6 +3913,7 @@ name = "snotes"
 version = "0.0.1"
 dependencies = [
  "gtk4",
+ "hayro",
  "nalgebra 0.34.2",
  "rnote-compose",
  "rnote-engine",

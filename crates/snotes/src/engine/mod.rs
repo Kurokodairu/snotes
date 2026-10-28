@@ -1,6 +1,8 @@
 //! Adapter around rnote-engine. Every call into the engine goes through this
 //! module, because the upstream API is not stable.
 
+pub mod pdf;
+
 use crate::snap::{SnapDetector, SnapEvent};
 use rnote_compose::builders::ShapeBuilderType;
 use rnote_compose::penevent::PenEvent;
