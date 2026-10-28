@@ -1,0 +1,326 @@
+//! Ink in and out of the engine: strokes as plain point lists, so storage
+//! never depends on rnote's own stroke types. Goes through engine snapshots,
+//! because the store's stroke access is crate-private.
+
+// Not called from the page session yet.
+#![allow(dead_code)]
+
+use super::{InkEngine, Update};
+use nalgebra as na;
+use rnote_compose::penpath::Element;
+use rnote_compose::shapes::Shape;
+use rnote_compose::style::smooth::SmoothOptions;
+use rnote_compose::{Color, PenPath, Style};
+use rnote_engine::store::chrono_comp::StrokeLayer;
+use rnote_engine::store::StrokeKey;
+use rnote_engine::strokes::{BrushStroke, Stroke};
+use serde_json::json;
+use slotmap::{SecondaryMap, SlotMap};
+use std::sync::Arc;
+
+/// Points used to approximate an ellipse outline.
+const ELLIPSE_POINTS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InkTool {
+    Pen,
+    Highlighter,
+}
+
+/// One stroke in page coordinates. Points are `[x, y, pressure]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InkStroke {
+    pub tool: InkTool,
+    /// RGBA, 0.0..=1.0.
+    pub colour: [f32; 4],
+    pub width: f64,
+    pub points: Vec<[f64; 3]>,
+}
+
+fn smooth_parts(style: &Style) -> Option<([f32; 4], f64)> {
+    let Style::Smooth(o) = style else {
+        return None;
+    };
+    let c = o.stroke_color?;
+    Some((
+        [c.r as f32, c.g as f32, c.b as f32, c.a as f32],
+        o.stroke_width,
+    ))
+}
+
+/// Outline of a shape as points, for the shapes the toolbar can draw.
+fn shape_points(shape: &Shape) -> Option<Vec<[f64; 3]>> {
+    let p = |v: na::Point2<f64>| [v.x, v.y, 0.5];
+    match shape {
+        Shape::Line(l) => Some(vec![[l.start.x, l.start.y, 0.5], [l.end.x, l.end.y, 0.5]]),
+        Shape::Rectangle(r) => {
+            let h = r.cuboid.half_extents;
+            let corner = |sx: f64, sy: f64| p(r.transform.affine * na::point![sx * h.x, sy * h.y]);
+            Some(vec![
+                corner(-1.0, -1.0),
+                corner(1.0, -1.0),
+                corner(1.0, 1.0),
+                corner(-1.0, 1.0),
+                corner(-1.0, -1.0),
+            ])
+        }
+        Shape::Ellipse(e) => Some(
+            (0..=ELLIPSE_POINTS)
+                .map(|i| {
+                    let a = std::f64::consts::TAU * i as f64 / ELLIPSE_POINTS as f64;
+                    p(e.transform.affine * na::point![e.radii.x * a.cos(), e.radii.y * a.sin()])
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+impl InkEngine {
+    /// All strokes in drawing order, plus how many could not be converted
+    /// (text, images, shapes other than line, rectangle and ellipse).
+    pub fn export_strokes(&self) -> (Vec<InkStroke>, usize) {
+        let snap = self.inner.take_snapshot();
+        let mut keys: Vec<StrokeKey> = snap.stroke_components.keys().collect();
+        keys.sort_by_key(|k| snap.chrono_components.get(*k).map(|c| **c));
+        let mut out = Vec::new();
+        let mut skipped = 0;
+        for key in keys {
+            let highlighter = snap
+                .chrono_components
+                .get(key)
+                .is_some_and(|c| c.layer == StrokeLayer::Highlighter);
+            let converted = match &*snap.stroke_components[key] {
+                Stroke::BrushStroke(b) => smooth_parts(&b.style).map(|(colour, width)| {
+                    let points = b
+                        .path
+                        .clone()
+                        .into_elements()
+                        .into_iter()
+                        .map(|e| [e.pos.x, e.pos.y, e.pressure])
+                        .collect();
+                    (colour, width, points)
+                }),
+                Stroke::ShapeStroke(s) => smooth_parts(&s.style)
+                    .and_then(|(colour, width)| Some((colour, width, shape_points(&s.shape)?))),
+                _ => None,
+            };
+            match converted {
+                Some((colour, width, points)) => out.push(InkStroke {
+                    tool: if highlighter {
+                        InkTool::Highlighter
+                    } else {
+                        InkTool::Pen
+                    },
+                    colour,
+                    width,
+                    points,
+                }),
+                None => skipped += 1,
+            }
+        }
+        (out, skipped)
+    }
+
+    /// Replace every stroke in the engine by `strokes` (undo history resets).
+    pub fn import_strokes(&mut self, strokes: &[InkStroke]) -> Update {
+        let mut snap = self.inner.take_snapshot();
+        let mut comps: SlotMap<StrokeKey, Arc<Stroke>> = SlotMap::with_key();
+        let mut chrono = SecondaryMap::new();
+        for (i, s) in strokes.iter().enumerate() {
+            let elements = s
+                .points
+                .iter()
+                .map(|p| Element::new(na::vector![p[0], p[1]], p[2]));
+            let Some(path) = PenPath::try_from_elements(elements) else {
+                continue;
+            };
+            let options = SmoothOptions {
+                stroke_width: s.width,
+                stroke_color: Some(Color::new(
+                    f64::from(s.colour[0]),
+                    f64::from(s.colour[1]),
+                    f64::from(s.colour[2]),
+                    f64::from(s.colour[3]),
+                )),
+                ..SmoothOptions::default()
+            };
+            let stroke =
+                Stroke::BrushStroke(BrushStroke::from_penpath(path, Style::Smooth(options)));
+            let key = comps.insert(Arc::new(stroke));
+            let layer = match s.tool {
+                InkTool::Pen => json!({ "user_layer": 0 }),
+                InkTool::Highlighter => json!("highlighter"),
+            };
+            let component = serde_json::from_value(json!({ "t": i + 1, "layer": layer }))
+                .expect("chrono component json matches rnote's format");
+            chrono.insert(key, Arc::new(component));
+        }
+        snap.chrono_counter = u32::try_from(comps.len()).unwrap_or(u32::MAX);
+        snap.stroke_components = Arc::new(comps);
+        snap.chrono_components = Arc::new(chrono);
+        self.inner.load_snapshot(snap).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{PenSample, PenTool, Rgba, ShapeKind, Tool};
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn active() -> InkEngine {
+        let mut e = InkEngine::new();
+        e.set_viewport_size(800.0, 600.0);
+        e
+    }
+
+    fn draw(e: &mut InkEngine, from: (f64, f64), to: (f64, f64)) {
+        let t = Instant::now();
+        let at = |f: f64| PenSample {
+            x: from.0 + (to.0 - from.0) * f,
+            y: from.1 + (to.1 - from.1) * f,
+            pressure: 0.4 + 0.4 * f,
+        };
+        e.pen_proximity(at(0.0), PenTool::Pen, t);
+        for i in 0..=10 {
+            e.pen_down(at(f64::from(i) / 10.0), PenTool::Pen, t);
+        }
+        e.pen_proximity(at(1.0), PenTool::Pen, t);
+    }
+
+    fn page(strokes: &[InkStroke]) -> Vec<InkStroke> {
+        let mut e = active();
+        e.import_strokes(strokes);
+        e.export_strokes().0
+    }
+
+    fn sample_stroke(tool: InkTool) -> InkStroke {
+        InkStroke {
+            tool,
+            colour: [0.0, 0.5, 1.0, 1.0],
+            width: 3.0,
+            points: vec![
+                [100.0, 120.0, 0.3],
+                [140.0, 130.0, 0.6],
+                [180.0, 125.0, 0.9],
+            ],
+        }
+    }
+
+    #[test]
+    fn drawn_stroke_exports_with_colour_width_and_pressure() {
+        let mut e = active();
+        e.set_pen_style(Rgba(1.0, 0.0, 0.0, 1.0), 4.0);
+        draw(&mut e, (100.0, 100.0), (300.0, 160.0));
+        let (strokes, skipped) = e.export_strokes();
+        assert_eq!(skipped, 0);
+        assert_eq!(strokes.len(), 1);
+        let s = &strokes[0];
+        assert_eq!(s.tool, InkTool::Pen);
+        assert_eq!(s.colour, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(s.width, 4.0);
+        assert!(s.points.len() >= 2);
+        assert!(s.points.iter().all(|p| (0.0..=1.0).contains(&p[2])));
+    }
+
+    #[test]
+    fn imported_strokes_come_back_unchanged() {
+        let input = vec![sample_stroke(InkTool::Pen)];
+        let back = page(&input);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].tool, InkTool::Pen);
+        assert_eq!(back[0].width, 3.0);
+        assert_eq!(back[0].points, input[0].points);
+        for (a, b) in back[0].colour.iter().zip(input[0].colour) {
+            assert!((a - b).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn highlighter_layer_survives_the_round_trip() {
+        let back = page(&[
+            sample_stroke(InkTool::Pen),
+            sample_stroke(InkTool::Highlighter),
+        ]);
+        let tools: Vec<InkTool> = back.iter().map(|s| s.tool).collect();
+        assert_eq!(tools.len(), 2);
+        assert!(tools.contains(&InkTool::Pen) && tools.contains(&InkTool::Highlighter));
+    }
+
+    #[test]
+    fn drawing_order_is_kept() {
+        let mut a = sample_stroke(InkTool::Pen);
+        a.points[0][0] = 10.0;
+        let mut b = sample_stroke(InkTool::Pen);
+        b.points[0][0] = 20.0;
+        let mut c = sample_stroke(InkTool::Pen);
+        c.points[0][0] = 30.0;
+        let back = page(&[a, b, c]);
+        let xs: Vec<f64> = back.iter().map(|s| s.points[0][0]).collect();
+        assert_eq!(xs, [10.0, 20.0, 30.0]);
+    }
+
+    #[test]
+    fn import_replaces_existing_ink_and_empty_import_clears() {
+        let mut e = active();
+        draw(&mut e, (100.0, 100.0), (300.0, 160.0));
+        e.import_strokes(&[sample_stroke(InkTool::Pen)]);
+        assert_eq!(e.export_strokes().0.len(), 1);
+        e.import_strokes(&[]);
+        assert!(e.export_strokes().0.is_empty());
+    }
+
+    #[test]
+    fn import_leaves_the_camera_alone() {
+        let mut e = active();
+        e.pan_by(0.0, -120.0);
+        let view = e.view();
+        e.import_strokes(&[sample_stroke(InkTool::Pen)]);
+        assert_eq!(e.view(), view);
+    }
+
+    #[test]
+    fn snapped_line_exports_as_two_points() {
+        let mut e = active();
+        let t0 = Instant::now();
+        let p = |x: f64, y: f64| PenSample {
+            x,
+            y,
+            pressure: 0.6,
+        };
+        e.pen_proximity(p(100.0, 100.0), PenTool::Pen, t0);
+        for i in 0..=20_u32 {
+            e.pen_down(
+                p(100.0 + 10.0 * f64::from(i), 100.0),
+                PenTool::Pen,
+                t0 + Duration::from_millis(10 * u64::from(i)),
+            );
+        }
+        e.pen_down(
+            p(300.0, 100.0),
+            PenTool::Pen,
+            t0 + Duration::from_millis(600),
+        );
+        e.pen_proximity(
+            p(300.0, 100.0),
+            PenTool::Pen,
+            t0 + Duration::from_millis(650),
+        );
+        let (strokes, skipped) = e.export_strokes();
+        assert_eq!((strokes.len(), skipped), (1, 0));
+        assert_eq!(strokes[0].points.len(), 2);
+    }
+
+    #[test]
+    fn rectangle_and_ellipse_export_as_outlines() {
+        for (kind, min_points) in [(ShapeKind::Rect, 5), (ShapeKind::Ellipse, 30)] {
+            let mut e = active();
+            e.set_tool(Tool::Shaper(kind));
+            draw(&mut e, (100.0, 100.0), (260.0, 200.0));
+            let (strokes, skipped) = e.export_strokes();
+            assert_eq!((strokes.len(), skipped), (1, 0), "{kind:?}");
+            assert!(strokes[0].points.len() >= min_points, "{kind:?}");
+        }
+    }
+}

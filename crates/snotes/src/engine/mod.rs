@@ -1,6 +1,7 @@
 //! Adapter around rnote-engine. Every call into the engine goes through this
 //! module, because the upstream API is not stable.
 
+mod ink;
 pub mod pdf;
 
 use crate::snap::{SnapDetector, SnapEvent};
@@ -21,6 +22,10 @@ const HIGHLIGHTER_WIDTH_FACTOR: f64 = 3.0;
 
 /// rnote's brush ignores pen-down this far outside the document (`INPUT_OVERSHOOT` upstream).
 const BRUSH_INPUT_OVERSHOOT: f64 = 30.0;
+
+/// A stroke may start this far left of the page edge (x = 0) and is held at
+/// the edge; further left it is ignored.
+const PAGE_EDGE_TOLERANCE: f64 = 8.0;
 
 /// One pen sample in widget coordinates (logical pixels, origin top-left).
 #[derive(Debug, Clone, Copy)]
@@ -316,10 +321,17 @@ impl InkEngine {
         self.inner.set_scale_factor(scale_factor).into()
     }
 
-    /// Widget coordinates to document coordinates.
-    fn to_doc(&self, sample: PenSample) -> Element {
+    /// Widget coordinates to document coordinates, unclamped.
+    fn to_doc_raw(&self, sample: PenSample) -> nalgebra::Vector2<f64> {
         let doc = self.inner.camera.transform().inverse() * nalgebra::point![sample.x, sample.y];
-        Element::new(doc.coords, sample.pressure)
+        doc.coords
+    }
+
+    /// Widget coordinates to document coordinates. A stroke that drifts left
+    /// of the page edge (x = 0) is held at the edge.
+    fn to_doc(&self, sample: PenSample) -> Element {
+        let doc = self.to_doc_raw(sample);
+        Element::new(nalgebra::vector![doc.x.max(0.0), doc.y], sample.pressure)
     }
 
     pub fn pen_down(&mut self, sample: PenSample, tool: PenTool, now: Instant) -> Update {
@@ -334,8 +346,12 @@ impl InkEngine {
             let p = self.to_doc(sample).pos;
             Some((p.x, p.y))
         };
+        if !self.stroke_in_bounds {
+            // Started outside the page: nothing is drawn, nothing snaps.
+            return Update::default();
+        }
         let mut update = self.send(PenEventKind::Down, sample, tool, now);
-        if snappable && self.stroke_in_bounds && !self.snapped {
+        if snappable && !self.snapped {
             if let SnapEvent::Snapped { start } = self.snap.push(sample, now) {
                 update.redraw |= self.begin_snapped_line(start, sample, tool, now).redraw;
             }
@@ -344,7 +360,11 @@ impl InkEngine {
     }
 
     pub fn pen_up(&mut self, sample: PenSample, tool: PenTool, now: Instant) -> Update {
-        let update = self.send(PenEventKind::Up, sample, tool, now);
+        let update = if self.stroking && !self.stroke_in_bounds {
+            Update::default()
+        } else {
+            self.send(PenEventKind::Up, sample, tool, now)
+        };
         self.end_stroke(update)
     }
 
@@ -356,16 +376,20 @@ impl InkEngine {
         } else {
             PenEventKind::Proximity
         };
-        let update = self.send(kind, sample, tool, now);
+        let update = if self.stroking && !self.stroke_in_bounds {
+            Update::default()
+        } else {
+            self.send(kind, sample, tool, now)
+        };
         self.end_stroke(update)
     }
 
     /// Whether the brush starts a stroke at this point (the document, loosened
     /// by the brush's input overshoot). A snap needs a live brush stroke to cancel.
     fn brush_accepts(&self, sample: PenSample) -> bool {
-        let p = self.to_doc(sample).pos;
+        let p = self.to_doc_raw(sample);
         let doc = &self.inner.document;
-        p.x >= doc.x - BRUSH_INPUT_OVERSHOOT
+        p.x >= (doc.x - BRUSH_INPUT_OVERSHOOT).max(-PAGE_EDGE_TOLERANCE)
             && p.x <= doc.x + doc.width + BRUSH_INPUT_OVERSHOOT
             && p.y >= doc.y - BRUSH_INPUT_OVERSHOOT
             && p.y <= doc.y + doc.height + BRUSH_INPUT_OVERSHOOT
@@ -683,6 +707,35 @@ mod tests {
         e.insert_vertical_space(400.0, 1500.0, Instant::now());
         let after = e.inner.bounds_w_content_extended().unwrap();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn stroke_drifting_left_of_the_page_edge_is_held_at_it() {
+        let mut e = active();
+        let t = Instant::now();
+        let at = |x: f64| PenSample {
+            x,
+            y: 300.0,
+            pressure: 0.5,
+        };
+        assert!(e.to_doc(at(400.0)).pos.x > 0.0);
+        e.pen_proximity(at(400.0), PenTool::Pen, t);
+        for x in [400.0, 300.0, 100.0, -200.0, -900.0] {
+            e.pen_down(at(x), PenTool::Pen, t);
+        }
+        e.pen_proximity(at(-900.0), PenTool::Pen, t);
+        assert_eq!(e.to_doc(at(-900.0)).pos.x, 0.0);
+        assert_eq!(e.undo_depth(), 1);
+    }
+
+    #[test]
+    fn stroke_starting_left_of_the_page_edge_is_ignored() {
+        let mut e = active();
+        stroke(&mut e, PenTool::Pen, (-50.0, 200.0), (300.0, 200.0));
+        assert_eq!(e.undo_depth(), 0);
+        // Just inside the tolerance still draws.
+        stroke(&mut e, PenTool::Pen, (96.0 - 5.0, 200.0), (300.0, 200.0));
+        assert_eq!(e.undo_depth(), 1);
     }
 
     #[test]
