@@ -64,6 +64,9 @@ fn main() -> gtk4::glib::ExitCode {
                     Key::z | Key::Z if ctrl && shift => canvas.redo(),
                     Key::z | Key::Z if ctrl => canvas.undo(),
                     Key::y | Key::Y if ctrl => canvas.redo(),
+                    Key::plus | Key::equal | Key::KP_Add if ctrl => canvas.zoom_step(1.25),
+                    Key::minus | Key::KP_Subtract if ctrl => canvas.zoom_step(0.8),
+                    Key::_0 | Key::KP_0 if ctrl => canvas.fit_view(),
                     Key::Delete | Key::BackSpace => canvas.delete_selected(),
                     _ => return glib::Propagation::Proceed,
                 }

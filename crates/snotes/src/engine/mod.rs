@@ -238,6 +238,20 @@ impl InkEngine {
         flags.into()
     }
 
+    /// Zoom so that `content_w` document units span `viewport_w` widget pixels,
+    /// page edge at the left. The camera clamps absurd zooms.
+    pub fn fit_width(&mut self, content_w: f64, viewport_w: f64) -> Update {
+        // Widget pixels per unit at zoom 1 (it includes the display scale).
+        let mut flags = self.inner.camera.zoom_to(1.0);
+        let per_unit = self.inner.camera.total_zoom();
+        flags |= self.inner.camera.zoom_to(viewport_w / content_w / per_unit);
+        flags |= self
+            .inner
+            .camera_set_offset_expand(nalgebra::vector![-VIEW_GUTTER, -VIEW_GUTTER]);
+        flags |= self.inner.update_rendering_current_viewport();
+        flags.into()
+    }
+
     /// Zoom by `factor` about the widget point (cx, cy), which stays fixed.
     pub fn zoom_by(&mut self, factor: f64, cx: f64, cy: f64) -> Update {
         let camera = &self.inner.camera;
@@ -780,6 +794,17 @@ mod tests {
         e.insert_vertical_space(400.0, 1500.0, Instant::now());
         let after = e.inner.bounds_w_content_extended().unwrap();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn fit_width_makes_the_content_span_the_viewport() {
+        let mut e = active(); // viewport 800 wide
+        e.fit_width(1000.0, 800.0);
+        let (ox, oy, zoom) = e.view();
+        assert!((zoom - 0.8).abs() < 1e-6, "{zoom}");
+        assert_eq!((ox, oy), (-VIEW_GUTTER, -VIEW_GUTTER));
+        e.fit_width(400.0, 800.0);
+        assert!((e.view().2 - 2.0).abs() < 1e-6);
     }
 
     #[test]

@@ -163,6 +163,27 @@ pub fn build(canvas: &Canvas) -> gtk4::Widget {
     bar.append(&redo);
 
     bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+    for (label, tip) in [("−", "Zoom out"), ("+", "Zoom in")] {
+        let button = gtk4::Button::with_label(label);
+        button.set_tooltip_text(Some(tip));
+        let factor = if label == "+" { 1.25 } else { 0.8 };
+        button.connect_clicked(glib::clone!(
+            #[weak]
+            canvas,
+            move |_| canvas.zoom_step(factor)
+        ));
+        bar.append(&button);
+    }
+    let fit = gtk4::Button::with_label("Fit");
+    fit.set_tooltip_text(Some("Fit the page to the window width"));
+    fit.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |_| canvas.fit_view()
+    ));
+    bar.append(&fit);
+
+    bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
     let import = gtk4::Button::with_label("Import PDF…");
     import.connect_clicked(glib::clone!(
         #[weak]

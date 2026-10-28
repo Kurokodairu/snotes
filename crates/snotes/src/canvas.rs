@@ -2,7 +2,7 @@
 //! engine out. Phase 0 spike, no page/row model yet.
 
 use crate::engine::pdf;
-use crate::engine::{PenSample, PenTool, Rgba, Tool, Update};
+use crate::engine::{InkEngine, PenSample, PenTool, Rgba, Tool, Update};
 use crate::free::{FreeSavePlan, FreeSession};
 use crate::layout::SLIDE_W;
 use crate::session::{SavePlan, Session};
@@ -54,6 +54,10 @@ impl Clone for Plan {
     }
 }
 
+/// Document units that should span the window when a page opens or Fit is
+/// pressed: the slide and a good part of its writing margin.
+const FIT_CONTENT_W: f64 = 1000.0;
+
 /// Autosave this long after the last change.
 const SAVE_DELAY: Duration = Duration::from_millis(1500);
 /// Slide bitmaps are rendered at one of these pixels-per-unit scales.
@@ -84,6 +88,32 @@ impl Canvas {
     }
 
     /// Called with a short message about what is happening to the page.
+    /// Fit the page to the window width (or show it at zoom 1 before the
+    /// window has a size).
+    fn fit_update(&self, engine: &mut InkEngine) -> Update {
+        let width = f64::from(self.width());
+        if width > 1.0 {
+            engine.fit_width(FIT_CONTENT_W, width)
+        } else {
+            engine.reset_view()
+        }
+    }
+
+    /// Fit the page to the window width.
+    pub fn fit_view(&self) {
+        let update = self.fit_update(&mut self.imp().engine.borrow_mut());
+        self.apply(update);
+    }
+
+    /// Zoom about the middle of the window (toolbar buttons and keys).
+    pub fn zoom_step(&self, factor: f64) {
+        self.zoom_by(
+            factor,
+            f64::from(self.width()) / 2.0,
+            f64::from(self.height()) / 2.0,
+        );
+    }
+
     pub fn set_status_handler(&self, handler: impl Fn(&str) + 'static) {
         *self.imp().status.borrow_mut() = Some(Box::new(handler));
     }
@@ -178,7 +208,7 @@ impl Canvas {
         let update = {
             let mut engine = imp.engine.borrow_mut();
             let mut update = engine.import_strokes(&strokes, &session.boundaries());
-            update.merge(engine.reset_view());
+            update.merge(self.fit_update(&mut engine));
             update
         };
         imp.slides.borrow_mut().clear();
@@ -598,6 +628,32 @@ mod imp {
             ));
             obj.add_controller(drag);
 
+            // Mouse wheel: pans; with Ctrl it zooms about the pointer.
+            let wheel =
+                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+            wheel.connect_scroll(glib::clone!(
+                #[weak]
+                obj,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |controller, dx, dy| {
+                    let ctrl = controller
+                        .current_event_state()
+                        .contains(gdk::ModifierType::CONTROL_MASK);
+                    if ctrl {
+                        let (px, py) = obj.imp().last_pointer.get().unwrap_or((
+                            f64::from(obj.width()) / 2.0,
+                            f64::from(obj.height()) / 2.0,
+                        ));
+                        obj.zoom_by((-dy * 0.1).exp(), px, py);
+                    } else {
+                        obj.pan_by(-dx * 40.0, -dy * 40.0);
+                    }
+                    glib::Propagation::Stop
+                }
+            ));
+            obj.add_controller(wheel);
+
             let zoom = gtk4::GestureZoom::new();
             zoom.connect_begin(glib::clone!(
                 #[weak]
@@ -941,5 +997,56 @@ fn open_any(dir: &std::path::Path) -> Result<Opened, String> {
     match page.body {
         crate::store::PageBody::Deck { .. } => Session::open(dir).map(Opened::Deck),
         crate::store::PageBody::Free { .. } => FreeSession::open(dir).map(Opened::Free),
+    }
+}
+
+/// Renders the real canvas widget offscreen to a PNG, to look at what the
+/// window shows. Needs a display (for example broadway):
+/// `SNOTES_SHOT_PDF=lecture.pdf SNOTES_SHOT_OUT=out.png SNOTES_NON_UNIQUE=1 \
+///  GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 \
+///  cargo test --features gui screenshot -- --ignored --nocapture`
+#[cfg(test)]
+mod screenshot {
+    use super::*;
+
+    fn spin(ms: u64) {
+        let ctx = glib::MainContext::default();
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn screenshot_of_the_canvas() {
+        gtk4::init().unwrap();
+        let root = std::env::temp_dir().join(format!("snotes-shot-{}", std::process::id()));
+        std::env::set_var("SNOTES_ROOT", &root);
+        let canvas = Canvas::new();
+        let window = gtk4::Window::builder()
+            .default_width(1440)
+            .default_height(900)
+            .child(&canvas)
+            .build();
+        window.present();
+        spin(300);
+        canvas.import_pdf(std::env::var("SNOTES_SHOT_PDF").unwrap().into());
+        spin(4000);
+        let (w, h) = (canvas.width() as f32, canvas.height() as f32);
+        let paintable = gtk4::WidgetPaintable::new(Some(&canvas));
+        let snapshot = gtk4::Snapshot::new();
+        paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+        let node = snapshot.to_node().expect("something was drawn");
+        let renderer = window.native().unwrap().renderer().unwrap();
+        let texture = renderer.render_texture(&node, None);
+        texture
+            .save_to_png(std::env::var("SNOTES_SHOT_OUT").unwrap())
+            .unwrap();
+        eprintln!("canvas {w}x{h} scale factor {}", canvas.scale_factor());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
