@@ -4,7 +4,6 @@
 use crate::engine::pdf;
 use crate::engine::{InkEngine, PenSample, PenTool, Rgba, Tool, Update};
 use crate::free::{FreeSavePlan, FreeSession};
-use crate::layout::SLIDE_W;
 use crate::session::{SavePlan, Session};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -54,9 +53,10 @@ impl Clone for Plan {
     }
 }
 
-/// Document units that should span the window when a page opens or Fit is
-/// pressed: the slide and a good part of its writing margin.
-const FIT_CONTENT_W: f64 = 1000.0;
+/// Writing margin shown beside the slide when a page is fitted to the window.
+const FIT_MARGIN_W: f64 = 500.0;
+/// Document units that span the window when a free page is fitted.
+const FIT_FREE_W: f64 = 1000.0;
 
 /// Autosave this long after the last change.
 const SAVE_DELAY: Duration = Duration::from_millis(1500);
@@ -88,12 +88,12 @@ impl Canvas {
     }
 
     /// Called with a short message about what is happening to the page.
-    /// Fit the page to the window width (or show it at zoom 1 before the
-    /// window has a size).
-    fn fit_update(&self, engine: &mut InkEngine) -> Update {
+    /// Fit `content` document units to the window width (or show the page at
+    /// zoom 1 before the window has a size).
+    fn fit_update(&self, engine: &mut InkEngine, content: f64) -> Update {
         let width = f64::from(self.width());
         if width > 1.0 {
-            engine.fit_width(FIT_CONTENT_W, width)
+            engine.fit_width(content, width)
         } else {
             engine.reset_view()
         }
@@ -101,7 +101,13 @@ impl Canvas {
 
     /// Fit the page to the window width.
     pub fn fit_view(&self) {
-        let update = self.fit_update(&mut self.imp().engine.borrow_mut());
+        let imp = self.imp();
+        let content = imp
+            .session
+            .borrow()
+            .as_ref()
+            .map_or(FIT_FREE_W, |s| s.layout.slide_w() + FIT_MARGIN_W);
+        let update = self.fit_update(&mut imp.engine.borrow_mut(), content);
         self.apply(update);
     }
 
@@ -208,7 +214,7 @@ impl Canvas {
         let update = {
             let mut engine = imp.engine.borrow_mut();
             let mut update = engine.import_strokes(&strokes, &session.boundaries());
-            update.merge(self.fit_update(&mut engine));
+            update.merge(self.fit_update(&mut engine, session.layout.slide_w() + FIT_MARGIN_W));
             update
         };
         imp.slides.borrow_mut().clear();
@@ -786,14 +792,15 @@ mod imp {
                 }
                 requested.insert(slide, scale);
             }
-            let Some(pdf_bytes) = self.session.borrow().as_ref().map(Session::pdf) else {
-                return;
+            let (pdf_bytes, slide_w) = match self.session.borrow().as_ref() {
+                Some(s) => (s.pdf(), s.layout.slide_w()),
+                None => return,
             };
             let generation = self.generation.get();
             let obj = self.obj().downgrade();
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || {
-                    pdf::render_slide(&pdf_bytes, slide as usize - 1, SLIDE_W, scale)
+                    pdf::render_slide(&pdf_bytes, slide as usize - 1, slide_w, scale)
                 })
                 .await;
                 let Some(obj) = obj.upgrade() else { return };

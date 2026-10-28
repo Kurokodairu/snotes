@@ -7,8 +7,9 @@
 
 use crate::store::RowSpec;
 
-/// Slides are scaled to this width (document units).
-pub const SLIDE_W: f64 = 520.0;
+/// New pages draw slides this wide (document units). Each page stores its own
+/// width, so pages made with an older value keep their ink beside the slide.
+pub const DEFAULT_SLIDE_W: f64 = 800.0;
 /// Gap left of the slide; nothing can be written further left.
 pub const SLIDE_X: f64 = 20.0;
 /// Space around the slide inside its row (half above, half below).
@@ -21,8 +22,6 @@ pub const BAND_H: f64 = 50.0;
 /// slide when the row grows, up to this far below the edge. The engine's
 /// anchors (80 units long) rely on this being shorter than they are.
 pub const MAX_STAY_REACH: f64 = 60.0;
-/// Where the writing area starts (right of the slide).
-pub const MARGIN_X: f64 = SLIDE_X + SLIDE_W + 20.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowGeom {
@@ -31,11 +30,13 @@ pub struct RowGeom {
     /// Slide width / height.
     pub aspect: f64,
     pub extra_height: f64,
+    /// Width the slide is drawn at.
+    pub slide_w: f64,
 }
 
 impl RowGeom {
     pub fn slide_height(&self) -> f64 {
-        SLIDE_W / self.aspect
+        self.slide_w / self.aspect
     }
 
     pub fn height(&self) -> f64 {
@@ -57,7 +58,7 @@ pub struct Shift {
 
 impl DeckLayout {
     /// `aspects[n - 1]` is the aspect ratio of slide `n`.
-    pub fn new(rows: &[RowSpec], aspects: &[f64]) -> Result<Self, String> {
+    pub fn new(rows: &[RowSpec], aspects: &[f64], slide_w: f64) -> Result<Self, String> {
         let rows = rows
             .iter()
             .map(|r| {
@@ -70,6 +71,7 @@ impl DeckLayout {
                     slide: r.slide,
                     aspect,
                     extra_height: r.extra_height,
+                    slide_w,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -78,6 +80,11 @@ impl DeckLayout {
 
     pub fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    /// Width the slides are drawn at.
+    pub fn slide_w(&self) -> f64 {
+        self.rows.first().map_or(DEFAULT_SLIDE_W, |r| r.slide_w)
     }
 
     pub fn row(&self, i: usize) -> &RowGeom {
@@ -101,7 +108,7 @@ impl DeckLayout {
         (
             SLIDE_X,
             self.top(i) + ROW_PAD / 2.0,
-            SLIDE_W,
+            self.rows[i].slide_w,
             self.rows[i].slide_height(),
         )
     }
@@ -233,24 +240,37 @@ mod tests {
     }
 
     const WIDE: f64 = 16.0 / 9.0;
+    /// The width pages had before it became a per-page setting.
+    const SLIDE_W: f64 = 520.0;
 
     fn layout(extra: &[f64]) -> DeckLayout {
-        DeckLayout::new(&specs(extra), &vec![WIDE; extra.len()]).unwrap()
+        DeckLayout::new(&specs(extra), &vec![WIDE; extra.len()], SLIDE_W).unwrap()
     }
 
     #[test]
     fn row_height_comes_from_the_slide_aspect() {
-        let l = DeckLayout::new(&specs(&[0.0, 0.0]), &[WIDE, 4.0 / 3.0]).unwrap();
+        let l = DeckLayout::new(&specs(&[0.0, 0.0]), &[WIDE, 4.0 / 3.0], SLIDE_W).unwrap();
         assert!((l.row(0).height() - (SLIDE_W * 9.0 / 16.0 + ROW_PAD)).abs() < 1e-9);
         assert!((l.row(1).height() - (SLIDE_W * 3.0 / 4.0 + ROW_PAD)).abs() < 1e-9);
         assert_eq!(l.top(1), l.row(0).height());
     }
 
     #[test]
+    fn slide_width_scales_the_whole_row() {
+        let rows = specs(&[0.0, 0.0]);
+        let narrow = DeckLayout::new(&rows, &[WIDE; 2], 520.0).unwrap();
+        let wide = DeckLayout::new(&rows, &[WIDE; 2], 800.0).unwrap();
+        assert_eq!(wide.slide_w(), 800.0);
+        assert!((wide.slide_rect(0).3 - 800.0 * 9.0 / 16.0).abs() < 1e-9);
+        assert!(wide.row(0).height() > narrow.row(0).height());
+        assert_eq!(wide.slide_rect(0).2, 800.0);
+    }
+
+    #[test]
     fn missing_or_bad_aspect_is_an_error() {
-        assert!(DeckLayout::new(&specs(&[0.0, 0.0]), &[WIDE]).is_err());
-        assert!(DeckLayout::new(&specs(&[0.0]), &[0.0]).is_err());
-        assert!(DeckLayout::new(&specs(&[0.0]), &[f64::NAN]).is_err());
+        assert!(DeckLayout::new(&specs(&[0.0, 0.0]), &[WIDE], SLIDE_W).is_err());
+        assert!(DeckLayout::new(&specs(&[0.0]), &[0.0], SLIDE_W).is_err());
+        assert!(DeckLayout::new(&specs(&[0.0]), &[f64::NAN], SLIDE_W).is_err());
     }
 
     #[test]

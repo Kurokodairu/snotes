@@ -26,6 +26,14 @@ pub struct DeckRef {
     /// Checked on open to notice a replaced or damaged PDF.
     pub sha256: String,
     pub pages: u32,
+    /// Width the slides are drawn at, in document units. Pages written before
+    /// this field existed used 520.
+    #[serde(default = "legacy_slide_width")]
+    pub slide_width: f64,
+}
+
+fn legacy_slide_width() -> f64 {
+    520.0
 }
 
 /// One row: a slide plus extra writing height. Heights are derived, never stored.
@@ -84,6 +92,9 @@ impl PageFile {
         let bad = |msg: String| Err(StoreError::Invalid(msg));
         match &self.body {
             PageBody::Deck { deck, rows } => {
+                if !(deck.slide_width.is_finite() && (100.0..=4000.0).contains(&deck.slide_width)) {
+                    return bad(format!("slide width {} is out of range", deck.slide_width));
+                }
                 let mut seen = HashSet::new();
                 for row in rows {
                     if row.slide == 0 || row.slide > deck.pages {

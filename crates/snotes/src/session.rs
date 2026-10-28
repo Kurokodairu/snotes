@@ -7,7 +7,7 @@
 
 use crate::engine::ink::{InkStroke, InkTool};
 use crate::engine::pdf;
-use crate::layout::{DeckLayout, Shift, MAX_STAY_REACH};
+use crate::layout::{DeckLayout, Shift, DEFAULT_SLIDE_W, MAX_STAY_REACH};
 use crate::store::{
     DeckRef, InkFile, PageBody, PageDir, PageFile, RowSpec, Stroke, StrokeTool, SCHEMA,
 };
@@ -75,6 +75,7 @@ impl Session {
             file: PDF_FILE.into(),
             sha256: sha256_hex(&bytes),
             pages: u32::try_from(aspects.len()).map_err(|_| "too many pages")?,
+            slide_width: DEFAULT_SLIDE_W,
         });
         let dir = PageDir::new(page_dir);
         dir.save_page(&page).map_err(|e| e.to_string())?;
@@ -96,7 +97,7 @@ impl Session {
             ));
         }
         let aspects = pdf::page_aspects(&bytes)?;
-        let layout = DeckLayout::new(&rows, &aspects)?;
+        let layout = DeckLayout::new(&rows, &aspects, deck.slide_width)?;
         Ok(Self {
             dir,
             pdf: Arc::new(bytes),
@@ -345,6 +346,28 @@ mod tests {
         assert!(page.join("page.json").exists());
         let reopened = Session::open(&page).unwrap();
         assert_eq!(reopened.layout, session.layout);
+    }
+
+    #[test]
+    fn new_pages_use_the_default_slide_width() {
+        let (_tmp, session) = imported(2);
+        assert_eq!(session.layout.slide_w(), DEFAULT_SLIDE_W);
+    }
+
+    #[test]
+    fn a_page_from_before_slide_width_was_stored_keeps_its_old_size() {
+        let (tmp, _) = imported(2);
+        let page = tmp.path().join("page");
+        // Drop the field, as in a page.json written by an older version.
+        let text = fs::read_to_string(page.join("page.json")).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        json["deck"].as_object_mut().unwrap().remove("slide_width");
+        fs::write(page.join("page.json"), json.to_string()).unwrap();
+
+        let old = Session::open(&page).unwrap();
+        assert_eq!(old.layout.slide_w(), 520.0);
+        let (_, _, w, _) = old.layout.slide_rect(0);
+        assert_eq!(w, 520.0);
     }
 
     #[test]

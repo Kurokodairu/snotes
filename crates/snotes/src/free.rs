@@ -3,7 +3,7 @@
 //! runs the save plans on a worker.
 
 use crate::engine::ink::{InkStroke, InkTool, MARKER_STEP};
-use crate::layout::SLIDE_W;
+use crate::layout::DEFAULT_SLIDE_W;
 use crate::store::{
     InkFile, Object, ObjectKind, PageBody, PageDir, PageFile, Stroke, StrokeTool, SCHEMA,
 };
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Pasted images are scaled down to at most this width (like a slide).
-const MAX_IMAGE_W: f64 = SLIDE_W;
+const MAX_IMAGE_W: f64 = DEFAULT_SLIDE_W;
 
 pub struct FreeSession {
     dir: PageDir,
@@ -336,6 +336,7 @@ mod tests {
             file: "slides.pdf".into(),
             sha256: "x".into(),
             pages: 1,
+            slide_width: 520.0,
         });
         PageDir::new(&dir).save_page(&page).unwrap();
         assert!(FreeSession::open(&dir).is_err());
@@ -347,8 +348,8 @@ mod tests {
         s.add_image(PNG, 1040, 520, 30.0, 40.0).unwrap();
         let o = &s.objects()[0];
         assert_eq!((o.x, o.y), (30.0, 40.0));
-        assert_eq!(o.w, SLIDE_W);
-        assert_eq!(o.h, SLIDE_W / 2.0);
+        assert_eq!(o.w, DEFAULT_SLIDE_W);
+        assert_eq!(o.h, DEFAULT_SLIDE_W / 2.0);
         // A small image keeps its size.
         s.add_image(PNG2, 200, 100, 0.0, 0.0).unwrap();
         assert_eq!((s.objects()[1].w, s.objects()[1].h), (200.0, 100.0));

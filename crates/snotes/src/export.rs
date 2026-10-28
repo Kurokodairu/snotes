@@ -4,7 +4,7 @@
 
 use crate::engine::ink::{draw_strokes, InkStroke};
 use crate::engine::pdf;
-use crate::layout::{DeckLayout, SLIDE_W};
+use crate::layout::DeckLayout;
 use crate::store::Object;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -104,7 +104,7 @@ pub fn export_pdf(
                     let bitmap = pdf::render_slide(
                         pdf_bytes,
                         slide as usize - 1,
-                        SLIDE_W,
+                        layout.slide_w(),
                         SLIDE_PX_PER_UNIT,
                     )?;
                     e.insert(to_surface(&bitmap)?)
@@ -254,7 +254,7 @@ mod tests {
                 extra_height: *e,
             })
             .collect();
-        DeckLayout::new(&rows, &vec![16.0 / 9.0; extra.len()]).unwrap()
+        DeckLayout::new(&rows, &vec![16.0 / 9.0; extra.len()], 520.0).unwrap()
     }
 
     fn line(from: (f64, f64), to: (f64, f64), width: f64) -> InkStroke {

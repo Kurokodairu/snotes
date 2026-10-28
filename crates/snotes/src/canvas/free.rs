@@ -38,7 +38,7 @@ impl Canvas {
         let update = {
             let mut engine = imp.engine.borrow_mut();
             let mut update = engine.import_strokes(&strokes, &[0.0]);
-            update.merge(self.fit_update(&mut engine));
+            update.merge(self.fit_update(&mut engine, super::FIT_FREE_W));
             update
         };
         imp.slides.borrow_mut().clear();

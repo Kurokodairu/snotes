@@ -201,6 +201,7 @@ mod tests {
             file: "slides.pdf".into(),
             sha256: "abc123".into(),
             pages,
+            slide_width: 520.0,
         })
     }
 
@@ -269,6 +270,10 @@ mod tests {
             panic!("not a deck");
         };
         assert_eq!((deck.file.as_str(), deck.pages), ("slides.pdf", 3));
+        assert_eq!(
+            deck.slide_width, 520.0,
+            "pages from before the field keep 520"
+        );
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].extra_height, 300.0);
     }
@@ -328,6 +333,32 @@ mod tests {
             }) => assert_eq!(supported, SCHEMA),
             other => panic!("expected Newer, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_nonsense_slide_width_is_rejected() {
+        let (_tmp, dir) = page_dir();
+        for width in [0.0, 5.0, -300.0, 100_000.0, f64::NAN] {
+            let mut page = deck(2);
+            if let PageBody::Deck { deck, .. } = &mut page.body {
+                deck.slide_width = width;
+            }
+            assert!(
+                matches!(dir.save_page(&page), Err(StoreError::Invalid(_))),
+                "{width}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_slide_width_is_saved_and_comes_back() {
+        let (_tmp, dir) = page_dir();
+        let mut page = deck(2);
+        if let PageBody::Deck { deck, .. } = &mut page.body {
+            deck.slide_width = 800.0;
+        }
+        dir.save_page(&page).unwrap();
+        assert_eq!(dir.load_page().unwrap(), page);
     }
 
     #[test]
