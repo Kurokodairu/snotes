@@ -108,6 +108,8 @@ impl FreeSession {
     }
 
     /// The page was renamed on disk; later saves must keep the new title.
+    // Called from the sidebar once it exists.
+    #[allow(dead_code)]
     pub fn set_title(&mut self, title: Option<String>) {
         self.title = title;
     }
