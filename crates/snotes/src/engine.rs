@@ -8,6 +8,7 @@ use rnote_compose::penpath::Element;
 use rnote_engine::engine::{EngineConfig, EngineConfigShared};
 use rnote_engine::engine::{EngineTask, EngineTaskReceiver};
 use rnote_engine::pens::pensconfig::brushconfig::BrushStyle;
+use rnote_engine::pens::pensconfig::toolsconfig::ToolStyle;
 use rnote_engine::pens::{PenMode, PenStyle};
 use rnote_engine::{Engine, WidgetFlags};
 use std::collections::HashSet;
@@ -102,6 +103,12 @@ pub struct InkEngine {
     stroking: bool,
     /// The live stroke has been snapped to a line (the shaper tool is active).
     snapped: bool,
+    /// The current stroke is ink (not an eraser stroke).
+    stroke_is_ink: bool,
+    /// Document position of the latest pen-down sample.
+    last_down: Option<(f64, f64)>,
+    /// Where the last finished ink stroke ended, until taken.
+    stroke_end: Option<(f64, f64)>,
 }
 
 impl InkEngine {
@@ -118,6 +125,9 @@ impl InkEngine {
             stroke_in_bounds: false,
             stroking: false,
             snapped: false,
+            stroke_is_ink: false,
+            last_down: None,
+            stroke_end: None,
         }
     }
 
@@ -197,6 +207,56 @@ impl InkEngine {
         flags.into()
     }
 
+    /// Document position where the last ink stroke ended, once.
+    pub fn take_stroke_end(&mut self) -> Option<(f64, f64)> {
+        self.stroke_end.take()
+    }
+
+    /// View as (offset x, offset y, zoom): widget = document * zoom - offset.
+    pub fn view(&self) -> (f64, f64, f64) {
+        let offset = self.inner.camera.offset();
+        (offset.x, offset.y, self.inner.camera.total_zoom())
+    }
+
+    /// Insert `delta` of blank space at document y: everything at or below it
+    /// moves down. Drives rnote's vertical-space tool with synthetic events,
+    /// because the store's translate calls are crate-private.
+    pub fn insert_vertical_space(&mut self, y: f64, delta: f64, now: Instant) -> Update {
+        {
+            let mut config = self.config.write();
+            config.snap_positions = false;
+            let tool = &mut config.pens_config.tools_config;
+            tool.style = ToolStyle::VerticalSpace;
+            tool.verticalspace_tool_config
+                .limit_movement_horizontal_borders = false;
+            tool.verticalspace_tool_config
+                .limit_movement_vertical_borders = false;
+        }
+        let mut flags = self.inner.change_pen_mode(PenMode::Pen);
+        flags |= self.inner.change_pen_style(PenStyle::Tools);
+        let at = |y: f64| Element::new(nalgebra::vector![0.0, y], 0.5);
+        let down = |element| PenEvent::Down {
+            element,
+            modifier_keys: HashSet::new(),
+        };
+        for event in [
+            down(at(y)),
+            down(at(y + delta)),
+            PenEvent::Up {
+                element: at(y + delta),
+                modifier_keys: HashSet::new(),
+            },
+        ] {
+            flags |= self
+                .inner
+                .handle_pen_event(event, Some(PenMode::Pen), now)
+                .1;
+        }
+        let mut update: Update = flags.into();
+        update.redraw |= self.set_tool(self.tool).redraw;
+        update
+    }
+
     pub fn undo(&mut self, now: Instant) -> Update {
         self.inner.undo(now).into()
     }
@@ -266,7 +326,12 @@ impl InkEngine {
             self.stroking = true;
             self.snap.reset();
             self.stroke_in_bounds = self.brush_accepts(sample);
+            self.stroke_is_ink = tool == PenTool::Pen && self.tool != Tool::Eraser;
         }
+        self.last_down = {
+            let p = self.to_doc(sample).pos;
+            Some((p.x, p.y))
+        };
         let mut update = self.send(PenEventKind::Down, sample, tool, now);
         if snappable && self.stroke_in_bounds && !self.snapped {
             if let SnapEvent::Snapped { start } = self.snap.push(sample, now) {
@@ -305,6 +370,9 @@ impl InkEngine {
     }
 
     fn end_stroke(&mut self, mut update: Update) -> Update {
+        if self.stroking && self.stroke_is_ink && self.stroke_in_bounds {
+            self.stroke_end = self.last_down;
+        }
         self.stroking = false;
         self.snap.reset();
         if self.snapped {
@@ -575,6 +643,44 @@ mod tests {
         stroke(&mut e, PenTool::Pen, (100.0, 300.0), (300.0, 340.0));
         assert!(!e.is_snapped());
         assert_eq!(e.undo_depth(), 2);
+    }
+
+    #[test]
+    fn stroke_end_is_reported_once_for_ink_only() {
+        let mut e = active();
+        stroke(&mut e, PenTool::Pen, (100.0, 100.0), (300.0, 160.0));
+        let expected = e
+            .to_doc(PenSample {
+                x: 300.0,
+                y: 160.0,
+                pressure: 0.5,
+            })
+            .pos;
+        assert_eq!(e.take_stroke_end(), Some((expected.x, expected.y)));
+        assert_eq!(e.take_stroke_end(), None);
+        stroke(&mut e, PenTool::Eraser, (100.0, 100.0), (200.0, 100.0));
+        assert_eq!(e.take_stroke_end(), None);
+    }
+
+    #[test]
+    fn inserting_space_moves_ink_below_and_restores_tool() {
+        let mut e = active();
+        stroke(&mut e, PenTool::Pen, (100.0, 100.0), (300.0, 120.0));
+        let before = e.inner.bounds_w_content_extended().unwrap();
+        e.insert_vertical_space(0.0, 3000.0, Instant::now());
+        let after = e.inner.bounds_w_content_extended().unwrap();
+        assert!(after.mins.y >= before.maxs.y, "{before:?} -> {after:?}");
+        assert_eq!(e.inner.current_pen_style_w_override(), PenStyle::Brush);
+    }
+
+    #[test]
+    fn inserting_space_leaves_ink_above_alone() {
+        let mut e = active();
+        stroke(&mut e, PenTool::Pen, (100.0, 100.0), (300.0, 120.0));
+        let before = e.inner.bounds_w_content_extended().unwrap();
+        e.insert_vertical_space(400.0, 1500.0, Instant::now());
+        let after = e.inner.bounds_w_content_extended().unwrap();
+        assert_eq!(before, after);
     }
 
     #[test]
