@@ -31,6 +31,20 @@ fn library_root() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("SnoteS"))
 }
 
+/// Loads the one stylesheet for the whole app.
+#[cfg(feature = "gui")]
+pub fn load_style() {
+    if let Some(display) = gtk4::gdk::Display::default() {
+        let provider = gtk4::CssProvider::new();
+        provider.load_from_string(include_str!("style.css"));
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
 #[cfg(feature = "gui")]
 fn main() -> gtk4::glib::ExitCode {
     use gtk4::glib;
@@ -53,6 +67,7 @@ fn main() -> gtk4::glib::ExitCode {
             window.present();
             return;
         }
+        load_style();
         let canvas = canvas::Canvas::new();
         let sidebar = sidebar::Sidebar::new(library::Library::new(library_root()), &canvas);
         let layout = gtk4::Box::new(gtk4::Orientation::Vertical, 0);

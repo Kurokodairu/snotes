@@ -37,3 +37,11 @@ to try it on a copy of your notes).
     move it with the Image tool, Delete removes it, Undo brings back each step.
 16. Export PDF for both kinds and open the files.
 17. Close and reopen: ink, row heights and images are as left.
+
+## Look and layout (style.css)
+
+- [ ] Toolbar: top row (sidebar, undo, redo, zoom, File menu) and tool row fit at 1200 px without scrolling.
+- [ ] Tap every top-row and tool button with the pen and with a finger; none is hard to hit.
+- [ ] File menu (☰): Import PDF, New exercise page, Paste image, Open page folder, Export PDF all work.
+- [ ] Sidebar: notebook names are readable, each notebook has its own stripe colour, selected section and page share one tint.
+- [ ] The ⋯ and ≡ controls are visible but quiet, and still work by touch.

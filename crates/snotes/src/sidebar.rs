@@ -17,16 +17,6 @@ use std::time::Duration;
 /// How long the "Deleted. Undo" message stays.
 const TOAST_SECS: u64 = 8;
 
-const CSS: &str = "
-.snotes-sidebar { background: alpha(@window_fg_color, 0.04); }
-.snotes-sidebar button { min-height: 40px; min-width: 40px; }
-.snotes-sidebar row { min-height: 48px; }
-.snotes-sidebar .nav-notebook label.title { font-weight: bold; }
-.snotes-sidebar .nav-section { padding-left: 18px; }
-.snotes-sidebar .selected-row { background: alpha(@accent_bg_color, 0.28); }
-.snotes-sidebar .toast { background: @accent_bg_color; color: @accent_fg_color; padding: 6px 10px; }
-";
-
 /// Called with the text a user entered.
 type PromptFn = Rc<dyn Fn(String)>;
 /// A menu entry that does something when chosen.
@@ -99,7 +89,16 @@ fn menu_button(text: &str) -> gtk4::MenuButton {
     let button = gtk4::MenuButton::new();
     button.set_child(Some(&gtk4::Label::new(Some(text))));
     button.set_always_show_arrow(false);
+    button.set_has_frame(false);
     button
+}
+
+/// One of eight notebook colours, the same for the same folder id.
+fn colour_class(id: &str) -> String {
+    let hash = id
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    format!("nb-c{}", hash % 8)
 }
 
 fn clear(list: &gtk4::ListBox) {
@@ -110,15 +109,6 @@ fn clear(list: &gtk4::ListBox) {
 
 impl Sidebar {
     pub fn new(lib: Library, canvas: &Canvas) -> Self {
-        if let Some(display) = gdk::Display::default() {
-            let provider = gtk4::CssProvider::new();
-            provider.load_from_string(CSS);
-            gtk4::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
         let state_path = state::state_path();
         let state = state::load(&state_path);
 
@@ -142,7 +132,7 @@ impl Sidebar {
         stack.add_named(&scrolled(&trash_list), Some("trash"));
 
         let left = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        left.set_width_request(230);
+        left.set_width_request(220);
         left.set_hexpand(false);
         left.append(&stack);
 
@@ -152,7 +142,7 @@ impl Sidebar {
         section_title.set_margin_top(8);
         section_title.set_margin_bottom(4);
         let middle = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        middle.set_width_request(270);
+        middle.set_width_request(240);
         middle.set_hexpand(false);
         middle.append(&section_title);
         middle.append(&scrolled(&pages));
@@ -559,6 +549,7 @@ impl Sidebar {
     fn notebook_row(&self, nb: &Notebook) -> gtk4::Box {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         row.add_css_class("nav-notebook");
+        row.add_css_class(&colour_class(&nb.id));
         let collapsed = self.inner.collapsed.borrow().contains(&nb.id);
         let toggle = gtk4::Button::with_label(if collapsed { "▸" } else { "▾" });
         toggle.add_css_class("flat");
@@ -621,6 +612,7 @@ impl Sidebar {
     fn section_row(&self, nb: &Notebook, sec: &Section) -> gtk4::Box {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         row.add_css_class("nav-section");
+        row.add_css_class(&colour_class(&nb.id));
         let button = gtk4::Button::with_label(&format!(
             "{}{}",
             sec.name,
@@ -735,7 +727,7 @@ impl Sidebar {
         actions: Vec<(&str, Action)>,
     ) -> gtk4::MenuButton {
         let button = menu_button("⋯");
-        button.add_css_class("flat");
+        button.add_css_class("row-action");
         let popover = gtk4::Popover::new();
         let items = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         popover.set_child(Some(&items));
@@ -790,6 +782,7 @@ impl Sidebar {
 
     fn handle(&self, id: &str) -> gtk4::Label {
         let handle = gtk4::Label::new(Some("≡"));
+        handle.add_css_class("row-action");
         handle.set_margin_start(6);
         handle.set_margin_end(6);
         let source = gtk4::DragSource::new();
@@ -1026,6 +1019,7 @@ mod screenshot {
         lib.delete(&deleted, 1_793_000_000).unwrap();
 
         let canvas = Canvas::new();
+        crate::load_style();
         let sidebar = Sidebar::new(lib, &canvas);
         let bar = crate::toolbar::build(&canvas, || {});
         let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -1102,6 +1096,7 @@ mod operations {
         FreeSession::create(&page, Some("Phasors".into())).unwrap();
 
         let canvas = Canvas::new();
+        crate::load_style();
         let sidebar = Sidebar::new(lib, &canvas);
         let window = gtk4::Window::builder()
             .default_width(1000)

@@ -1,10 +1,10 @@
-//! Top toolbar: tool buttons, colour presets, width slider, undo/redo.
-//! Talks to the canvas only; no engine types.
+//! Top bars: a title row (sidebar, undo, zoom, File menu) and a tool row
+//! (tools, colours, width). Talks to the canvas only; no engine types.
 
 use crate::canvas::Canvas;
 use crate::engine::{Rgba, ShapeKind, Tool};
+use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{gdk, glib};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -17,38 +17,158 @@ const PRESETS: [(&str, Rgba); 5] = [
     ("orange", Rgba(0.95, 0.5, 0.05, 1.0)),
 ];
 
-/// 48 px targets are big enough to hit with a pen in tablet mode.
-const CSS: &str = "
-.snotes-toolbar button { min-width: 48px; min-height: 48px; }
-.swatch-black { color: #000000; } .swatch-blue { color: #1a4de6; }
-.swatch-red { color: #d91a1a; } .swatch-green { color: #1a9933; }
-.swatch-orange { color: #f28000; }
-.swatch { font-size: 28px; }
-";
+fn icon_button(icon: &str, tip: &str) -> gtk4::Button {
+    let button = gtk4::Button::from_icon_name(icon);
+    button.add_css_class("flat");
+    button.set_tooltip_text(Some(tip));
+    button
+}
+
+/// A toggle with a label child. Not `with_label`: that adds `.text-button`,
+/// which a user's own gtk.css often styles with a priority ours cannot beat.
+fn tool_button(label: &str) -> gtk4::ToggleButton {
+    let button = gtk4::ToggleButton::new();
+    button.set_child(Some(&gtk4::Label::new(Some(label))));
+    button.add_css_class("tool");
+    button
+}
 
 pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widget {
-    if let Some(display) = gdk::Display::default() {
-        let provider = gtk4::CssProvider::new();
-        provider.load_from_string(CSS);
-        gtk4::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
+    // ---- title row ------------------------------------------------------
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    top.add_css_class("snotes-topbar");
 
-    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    bar.add_css_class("snotes-toolbar");
-    bar.set_margin_start(6);
-    bar.set_margin_end(6);
-    bar.set_margin_top(4);
-    bar.set_margin_bottom(4);
-
-    let sidebar = gtk4::Button::with_label("☰");
-    sidebar.set_tooltip_text(Some("Show or hide the sidebar (Ctrl+B)"));
+    let sidebar = icon_button("sidebar-show-symbolic", "Show or hide the sidebar (Ctrl+B)");
     sidebar.connect_clicked(move |_| toggle_sidebar());
-    bar.append(&sidebar);
-    bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+    top.append(&sidebar);
+    top.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+
+    let undo = icon_button("edit-undo-symbolic", "Undo (Ctrl+Z)");
+    let redo = icon_button("edit-redo-symbolic", "Redo (Ctrl+Y)");
+    undo.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |_| canvas.undo()
+    ));
+    redo.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |_| canvas.redo()
+    ));
+    top.append(&undo);
+    top.append(&redo);
+    top.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+
+    let zoom_out = icon_button("zoom-out-symbolic", "Zoom out (Ctrl+-)");
+    let zoom_in = icon_button("zoom-in-symbolic", "Zoom in (Ctrl++)");
+    let fit = icon_button(
+        "zoom-fit-best-symbolic",
+        "Fit the page to the window width (Ctrl+0)",
+    );
+    zoom_out.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |_| canvas.zoom_step(0.8)
+    ));
+    zoom_in.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |_| canvas.zoom_step(1.25)
+    ));
+    fit.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |_| canvas.fit_view()
+    ));
+    top.append(&zoom_out);
+    top.append(&zoom_in);
+    top.append(&fit);
+
+    let status = gtk4::Label::new(None);
+    status.set_hexpand(true);
+    status.set_halign(gtk4::Align::End);
+    status.set_ellipsize(gtk4::pango::EllipsizeMode::Start);
+    status.add_css_class("dim-label");
+    canvas.set_status_handler(glib::clone!(
+        #[weak]
+        status,
+        move |message| status.set_text(message)
+    ));
+    top.append(&status);
+
+    // File menu: the less used actions.
+    let file = gtk4::MenuButton::new();
+    file.set_icon_name("open-menu-symbolic");
+    file.set_tooltip_text(Some("File"));
+    file.set_has_frame(false);
+    let popover = gtk4::Popover::new();
+    let items = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    popover.set_child(Some(&items));
+    file.set_popover(Some(&popover));
+    let entry = |label: &str, action: Box<dyn Fn()>| {
+        let item = gtk4::Button::with_label(label);
+        item.add_css_class("flat");
+        if let Some(l) = item.child().and_downcast::<gtk4::Label>() {
+            l.set_xalign(0.0);
+        }
+        let popover = popover.clone();
+        item.connect_clicked(move |_| {
+            popover.popdown();
+            action();
+        });
+        items.append(&item);
+    };
+    entry(
+        "Import PDF…",
+        Box::new(glib::clone!(
+            #[weak]
+            canvas,
+            #[weak]
+            file,
+            move || choose(&file, false, canvas.clone())
+        )),
+    );
+    entry(
+        "New exercise page",
+        Box::new(glib::clone!(
+            #[weak]
+            canvas,
+            move || canvas.new_exercise_page()
+        )),
+    );
+    entry(
+        "Paste image",
+        Box::new(glib::clone!(
+            #[weak]
+            canvas,
+            move || canvas.paste_image(false)
+        )),
+    );
+    entry(
+        "Open page folder…",
+        Box::new(glib::clone!(
+            #[weak]
+            canvas,
+            #[weak]
+            file,
+            move || choose(&file, true, canvas.clone())
+        )),
+    );
+    entry(
+        "Export PDF…",
+        Box::new(glib::clone!(
+            #[weak]
+            canvas,
+            #[weak]
+            file,
+            move || choose_export(&file, canvas.clone())
+        )),
+    );
+    top.append(&file);
+
+    // ---- tool row -------------------------------------------------------
+    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    bar.add_css_class("snotes-tools");
 
     let colour = Rc::new(Cell::new(PRESETS[0].1));
     let width = Rc::new(Cell::new(DEFAULT_WIDTH));
@@ -63,14 +183,14 @@ pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widg
         ("Pen", Tool::Pen),
         ("Marker", Tool::Highlighter),
         ("Eraser", Tool::Eraser),
+        ("Lasso", Tool::Lasso),
         ("Line", Tool::Shaper(ShapeKind::Line)),
         ("Rect", Tool::Shaper(ShapeKind::Rect)),
         ("Oval", Tool::Shaper(ShapeKind::Ellipse)),
-        ("Lasso", Tool::Lasso),
     ];
     let mut group: Option<gtk4::ToggleButton> = None;
     for (label, tool) in tools {
-        let button = gtk4::ToggleButton::with_label(label);
+        let button = tool_button(label);
         match &group {
             Some(first) => button.set_group(Some(first)),
             None => {
@@ -89,7 +209,7 @@ pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widg
 
     // The Image tool: click an image to select it, drag to move it. It is in
     // the same group, so choosing a drawing tool leaves it.
-    let image_tool = gtk4::ToggleButton::with_label("Image");
+    let image_tool = tool_button("Image");
     if let Some(first) = &group {
         image_tool.set_group(Some(first));
     }
@@ -116,12 +236,13 @@ pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widg
 
     bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
 
-    // Colour presets: another radio group.
+    // Colour presets: another radio group of round dots.
     let mut colours: Option<gtk4::ToggleButton> = None;
     for (name, rgba) in PRESETS {
-        let button = gtk4::ToggleButton::with_label("●");
+        let button = gtk4::ToggleButton::new();
         button.add_css_class("swatch");
         button.add_css_class(&format!("swatch-{name}"));
+        button.set_tooltip_text(Some(name));
         match &colours {
             Some(first) => button.set_group(Some(first)),
             None => {
@@ -141,8 +262,10 @@ pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widg
 
     let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.5, 20.0, 0.5);
     scale.set_value(DEFAULT_WIDTH);
-    scale.set_width_request(160);
+    scale.set_width_request(140);
     scale.set_valign(gtk4::Align::Center);
+    scale.set_margin_start(8);
+    scale.set_tooltip_text(Some("Pen width"));
     {
         let (width, push_style) = (width.clone(), push_style.clone());
         scale.connect_value_changed(move |s| {
@@ -152,108 +275,26 @@ pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widg
     }
     bar.append(&scale);
 
-    bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
-    let undo = gtk4::Button::with_label("Undo");
-    let redo = gtk4::Button::with_label("Redo");
-    undo.connect_clicked(glib::clone!(
-        #[weak]
-        canvas,
-        move |_| canvas.undo()
-    ));
-    redo.connect_clicked(glib::clone!(
-        #[weak]
-        canvas,
-        move |_| canvas.redo()
-    ));
-    bar.append(&undo);
-    bar.append(&redo);
-
-    bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
-    for (label, tip) in [("−", "Zoom out"), ("+", "Zoom in")] {
-        let button = gtk4::Button::with_label(label);
-        button.set_tooltip_text(Some(tip));
-        let factor = if label == "+" { 1.25 } else { 0.8 };
-        button.connect_clicked(glib::clone!(
-            #[weak]
-            canvas,
-            move |_| canvas.zoom_step(factor)
-        ));
-        bar.append(&button);
-    }
-    let fit = gtk4::Button::with_label("Fit");
-    fit.set_tooltip_text(Some("Fit the page to the window width"));
-    fit.connect_clicked(glib::clone!(
-        #[weak]
-        canvas,
-        move |_| canvas.fit_view()
-    ));
-    bar.append(&fit);
-
-    bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
-    let import = gtk4::Button::with_label("Import PDF…");
-    import.connect_clicked(glib::clone!(
-        #[weak]
-        canvas,
-        move |b| choose(b, false, canvas.clone())
-    ));
-    let open = gtk4::Button::with_label("Open page…");
-    open.connect_clicked(glib::clone!(
-        #[weak]
-        canvas,
-        move |b| choose(b, true, canvas.clone())
-    ));
-    let export = gtk4::Button::with_label("Export PDF…");
-    export.connect_clicked(glib::clone!(
-        #[weak]
-        canvas,
-        move |b| choose_export(b, canvas.clone())
-    ));
-    let exercise = gtk4::Button::with_label("New exercise");
-    exercise.connect_clicked(glib::clone!(
-        #[weak]
-        canvas,
-        move |_| canvas.new_exercise_page()
-    ));
-    let paste = gtk4::Button::with_label("Paste image");
-    paste.connect_clicked(glib::clone!(
-        #[weak]
-        canvas,
-        move |_| canvas.paste_image(false)
-    ));
-    bar.append(&import);
-    bar.append(&exercise);
-    bar.append(&paste);
-    bar.append(&open);
-    bar.append(&export);
-
-    let status = gtk4::Label::new(None);
-    status.set_hexpand(true);
-    status.set_halign(gtk4::Align::End);
-    status.set_ellipsize(gtk4::pango::EllipsizeMode::Start);
-    status.add_css_class("dim-label");
-    canvas.set_status_handler(glib::clone!(
-        #[weak]
-        status,
-        move |message| status.set_text(message)
-    ));
-    bar.append(&status);
-
-    // The bar is wider than a small window: scroll it sideways instead of
-    // letting it force the window wider.
+    // The tool row can be wider than a small window: scroll it sideways
+    // instead of letting it force the window wider.
     let scroller = gtk4::ScrolledWindow::new();
     scroller.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
     scroller.set_propagate_natural_height(true);
     scroller.set_child(Some(&bar));
-    scroller.upcast()
+
+    let both = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    both.append(&top);
+    both.append(&scroller);
+    both.upcast()
 }
 
 /// Ask for a PDF to import (used by the sidebar's New page menu).
-pub fn choose_pdf(button: &gtk4::Button, canvas: Canvas) {
+pub fn choose_pdf(button: &impl IsA<gtk4::Widget>, canvas: Canvas) {
     choose(button, false, canvas);
 }
 
 /// Ask for a PDF to import, or a page folder to open.
-fn choose(button: &gtk4::Button, open_folder: bool, canvas: Canvas) {
+fn choose(button: &impl IsA<gtk4::Widget>, open_folder: bool, canvas: Canvas) {
     let dialog = gtk4::FileDialog::new();
     let window = button.root().and_downcast::<gtk4::Window>();
     if open_folder {
@@ -288,7 +329,7 @@ fn choose(button: &gtk4::Button, open_folder: bool, canvas: Canvas) {
 }
 
 /// Ask where to write the PDF.
-fn choose_export(button: &gtk4::Button, canvas: Canvas) {
+fn choose_export(button: &impl IsA<gtk4::Widget>, canvas: Canvas) {
     let dialog = gtk4::FileDialog::new();
     dialog.set_title("Export as PDF");
     if let Some(name) = canvas.export_name() {
