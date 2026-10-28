@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 mod free;
 
 type StatusHandler = Box<dyn Fn(&str)>;
+type ToolHandler = Box<dyn Fn(bool)>;
 
 /// A page that has been loaded, whichever kind it is.
 enum Opened {
@@ -72,6 +73,7 @@ impl Canvas {
     }
 
     pub fn set_tool(&self, tool: Tool) {
+        self.imp().move_mode.set(false);
         let update = self.imp().engine.borrow_mut().set_tool(tool);
         self.apply(update);
     }
@@ -405,6 +407,7 @@ impl Canvas {
             let before = imp.engine.borrow().boundary_ys();
             let update = imp.engine.borrow_mut().undo(Instant::now());
             self.apply(update);
+            self.follow_marker();
             let rows_moved = self.follow_anchors();
             let more = imp.engine.borrow().can_undo();
             if !rows_moved || !more {
@@ -423,6 +426,7 @@ impl Canvas {
         let imp = self.imp();
         let update = imp.engine.borrow_mut().redo(Instant::now());
         self.apply(update);
+        self.follow_marker();
         self.follow_anchors();
         // Only a deck page has row shifts to redo along with an edit.
         while imp.session.borrow().is_some() && imp.engine.borrow().can_redo() {
@@ -509,8 +513,14 @@ mod imp {
         pub(super) image_textures: RefCell<HashMap<String, gdk::Texture>>,
         /// Dragging moves pasted images instead of drawing.
         pub(super) move_mode: Cell<bool>,
-        /// The image being dragged: its id and the last pointer position (page units).
-        pub(super) drag: RefCell<Option<(String, f64, f64)>>,
+        /// The image being dragged: its id, the last pointer position (page
+        /// units) and whether it has moved.
+        pub(super) drag: RefCell<Option<(String, f64, f64, bool)>>,
+        /// The selected image of a free page.
+        pub(super) selected: RefCell<Option<String>>,
+        /// Last pen or cursor position over the canvas, in widget pixels.
+        pub(super) last_pointer: Cell<Option<(f64, f64)>>,
+        pub(super) image_tool: RefCell<Option<ToolHandler>>,
         /// Rendered slides by slide number, with the scale they were rendered at.
         pub(super) slides: RefCell<HashMap<u32, (gdk::Texture, f64)>>,
         /// Highest scale requested per slide, so each is rendered once.
@@ -812,6 +822,9 @@ mod imp {
                 return glib::Propagation::Proceed;
             };
 
+            if let Some((sample, _)) = samples.last() {
+                self.last_pointer.set(Some((sample.x, sample.y)));
+            }
             if self.move_mode.get() && self.free.borrow().is_some() {
                 if let Some((sample, _)) = samples.last() {
                     self.obj().drag_image(state, sample.x, sample.y);

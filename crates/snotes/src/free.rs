@@ -2,12 +2,13 @@
 //! coordinates, nothing left of x = 0. No GTK; the canvas feeds it strokes and
 //! runs the save plans on a worker.
 
-use crate::engine::ink::{InkStroke, InkTool};
+use crate::engine::ink::{InkStroke, InkTool, MARKER_STEP};
 use crate::layout::SLIDE_W;
 use crate::store::{
     InkFile, Object, ObjectKind, PageBody, PageDir, PageFile, Stroke, StrokeTool, SCHEMA,
 };
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,6 +23,11 @@ pub struct FreeSession {
     /// Asset files not on disk yet: path inside the page folder, bytes.
     pending_assets: Vec<(String, Arc<Vec<u8>>)>,
     next_id: u32,
+    /// Every version of the image list, by number. The engine's marker anchor
+    /// sits at `number * MARKER_STEP`, so its undo and redo say which one is
+    /// current (see `follow_marker`).
+    versions: HashMap<u32, Vec<Object>>,
+    version: u32,
 }
 
 /// Everything a save has to write, detached so it can run on a worker.
@@ -85,6 +91,8 @@ impl FreeSession {
         Ok(Self {
             dir,
             saved_objects: objects.clone(),
+            versions: HashMap::from([(0, objects.clone())]),
+            version: 0,
             objects,
             saved_ink: None,
             pending_assets: Vec::new(),
@@ -171,6 +179,35 @@ impl FreeSession {
             o.x = (o.x + dx).max(0.0);
             o.y = (o.y + dy).max(0.0);
         }
+    }
+
+    /// Take an object off the page.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let before = self.objects.len();
+        self.objects.retain(|o| o.id != id);
+        self.objects.len() != before
+    }
+
+    /// Call after a change to the images (paste, move, delete) that should be
+    /// one undo step; the caller then advances the engine's marker.
+    pub fn commit(&mut self) {
+        self.version += 1;
+        self.versions.insert(self.version, self.objects.clone());
+    }
+
+    /// After an engine undo or redo: take the images of the version the marker
+    /// (at page y `marker_y`) points to. Returns whether they changed.
+    pub fn follow_marker(&mut self, marker_y: f64) -> bool {
+        let number = (marker_y / MARKER_STEP).round().max(0.0) as u32;
+        if number == self.version {
+            return false;
+        }
+        let Some(objects) = self.versions.get(&number) else {
+            return false;
+        };
+        self.objects = objects.clone();
+        self.version = number;
+        true
     }
 
     /// Bring an object to the top of the draw order.
@@ -403,6 +440,68 @@ mod tests {
         assert!(s.object_at(500.0, 500.0).is_none());
         s.raise(&below);
         assert_eq!(s.object_at(150.0, 150.0).unwrap().id, below);
+    }
+
+    #[test]
+    fn follow_marker_restores_the_image_list_of_that_version() {
+        let (_tmp, mut s) = page();
+        let a = s.add_image(PNG, 100, 100, 0.0, 0.0).unwrap();
+        s.commit(); // version 1: one image
+        s.move_object(&a, 50.0, 60.0);
+        s.commit(); // version 2: moved
+        s.add_image(PNG2, 100, 100, 300.0, 0.0).unwrap();
+        s.commit(); // version 3: two images
+        assert_eq!(s.objects().len(), 2);
+
+        assert!(s.follow_marker(2.0 * MARKER_STEP));
+        assert_eq!(s.objects().len(), 1);
+        assert_eq!((s.objects()[0].x, s.objects()[0].y), (50.0, 60.0));
+        assert!(s.follow_marker(MARKER_STEP));
+        assert_eq!((s.objects()[0].x, s.objects()[0].y), (0.0, 0.0));
+        assert!(s.follow_marker(0.0));
+        assert!(s.objects().is_empty());
+        assert!(!s.follow_marker(0.0), "already there");
+        assert!(s.follow_marker(3.0 * MARKER_STEP), "redo all the way");
+        assert_eq!(s.objects().len(), 2);
+    }
+
+    #[test]
+    fn follow_marker_ignores_a_position_it_does_not_know() {
+        let (_tmp, mut s) = page();
+        s.add_image(PNG, 100, 100, 0.0, 0.0).unwrap();
+        s.commit();
+        assert!(!s.follow_marker(9.0 * MARKER_STEP));
+        assert_eq!(s.objects().len(), 1);
+    }
+
+    #[test]
+    fn a_new_change_after_an_undo_replaces_the_abandoned_future() {
+        let (_tmp, mut s) = page();
+        s.add_image(PNG, 100, 100, 0.0, 0.0).unwrap();
+        s.commit(); // 1
+        s.add_image(PNG2, 100, 100, 0.0, 0.0).unwrap();
+        s.commit(); // 2
+        s.follow_marker(MARKER_STEP); // undo to 1
+        let id = s.objects()[0].id.clone();
+        s.move_object(&id, 5.0, 5.0);
+        s.commit(); // the engine marker goes 1 -> 2 again
+        s.follow_marker(0.0);
+        assert!(s.follow_marker(2.0 * MARKER_STEP));
+        assert_eq!(s.objects().len(), 1, "the abandoned second image is gone");
+        assert_eq!(s.objects()[0].x, 5.0);
+    }
+
+    #[test]
+    fn deleting_an_image_removes_it_and_undo_brings_it_back() {
+        let (_tmp, mut s) = page();
+        let id = s.add_image(PNG, 100, 100, 0.0, 0.0).unwrap();
+        s.commit();
+        assert!(s.remove(&id));
+        assert!(!s.remove(&id), "already gone");
+        s.commit();
+        assert!(s.objects().is_empty());
+        s.follow_marker(MARKER_STEP);
+        assert_eq!(s.objects().len(), 1);
     }
 
     #[test]

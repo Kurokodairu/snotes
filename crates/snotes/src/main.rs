@@ -21,10 +21,23 @@ fn main() -> gtk4::glib::ExitCode {
     use gtk4::glib;
     use gtk4::prelude::*;
 
+    // SNOTES_NON_UNIQUE=1 keeps a test run from handing over to a running
+    // instance (and from opening windows in it).
+    let flags = if std::env::var_os("SNOTES_NON_UNIQUE").is_some() {
+        gtk4::gio::ApplicationFlags::NON_UNIQUE
+    } else {
+        gtk4::gio::ApplicationFlags::empty()
+    };
     let app = gtk4::Application::builder()
         .application_id("dev.snotes.Spike")
+        .flags(flags)
         .build();
     app.connect_activate(|app| {
+        // Starting the app again focuses the window it already has.
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
         let canvas = canvas::Canvas::new();
         let layout = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         layout.append(&toolbar::build(&canvas));
@@ -43,12 +56,18 @@ fn main() -> gtk4::glib::ExitCode {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_, key, _, modifiers| {
+                use gtk4::gdk::Key;
                 let ctrl = modifiers.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-                if ctrl && matches!(key, gtk4::gdk::Key::v | gtk4::gdk::Key::V) {
-                    canvas.paste_image();
-                    return glib::Propagation::Stop;
+                let shift = modifiers.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+                match key {
+                    Key::v | Key::V if ctrl => canvas.paste_image(true),
+                    Key::z | Key::Z if ctrl && shift => canvas.redo(),
+                    Key::z | Key::Z if ctrl => canvas.undo(),
+                    Key::y | Key::Y if ctrl => canvas.redo(),
+                    Key::Delete | Key::BackSpace => canvas.delete_selected(),
+                    _ => return glib::Propagation::Proceed,
                 }
-                glib::Propagation::Proceed
+                glib::Propagation::Stop
             }
         ));
         window.add_controller(keys);

@@ -267,6 +267,29 @@ impl InkEngine {
     /// moves down. Drives rnote's vertical-space tool with synthetic events,
     /// because the store's translate calls are crate-private.
     pub fn insert_vertical_space(&mut self, y: f64, delta: f64, now: Instant) -> Update {
+        self.vertical_tool(0.0, y, delta, false, now)
+    }
+
+    /// Free pages: advance the marker anchor by one step, which gives the
+    /// engine a history entry that carries the page's list of images. Only
+    /// strokes in the anchors' column (left of the page) are moved.
+    pub fn bump_marker(&mut self, now: Instant) -> Update {
+        let Some(y) = self.boundary_ys().first().copied() else {
+            return Update::default();
+        };
+        self.vertical_tool(ink::ANCHOR_X, y - 0.25, ink::MARKER_STEP, true, now)
+    }
+
+    /// Run the vertical-space tool: press at (x, y), drag down by `delta`,
+    /// release. `column_only` limits it to the page-wide column containing x.
+    fn vertical_tool(
+        &mut self,
+        x: f64,
+        y: f64,
+        delta: f64,
+        column_only: bool,
+        now: Instant,
+    ) -> Update {
         {
             let mut config = self.config.write();
             config.snap_positions = false;
@@ -275,11 +298,13 @@ impl InkEngine {
             tool.verticalspace_tool_config
                 .limit_movement_horizontal_borders = false;
             tool.verticalspace_tool_config
-                .limit_movement_vertical_borders = false;
+                .limit_movement_vertical_borders = column_only;
         }
+        // The tool scrolls the view towards the pointer; the view must stay put.
+        let view = self.inner.camera.offset();
         let mut flags = self.inner.change_pen_mode(PenMode::Pen);
         flags |= self.inner.change_pen_style(PenStyle::Tools);
-        let at = |y: f64| Element::new(nalgebra::vector![0.0, y], 0.5);
+        let at = |y: f64| Element::new(nalgebra::vector![x, y], 0.5);
         let down = |element| PenEvent::Down {
             element,
             modifier_keys: HashSet::new(),
@@ -297,6 +322,8 @@ impl InkEngine {
                 .handle_pen_event(event, Some(PenMode::Pen), now)
                 .1;
         }
+        flags |= self.inner.camera_set_offset_expand(view);
+        flags |= self.inner.update_rendering_current_viewport();
         let mut update: Update = flags.into();
         update.merge(self.set_tool(self.tool));
         update
@@ -753,6 +780,18 @@ mod tests {
         e.insert_vertical_space(400.0, 1500.0, Instant::now());
         let after = e.inner.bounds_w_content_extended().unwrap();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn a_vertical_shift_does_not_scroll_the_view() {
+        let mut e = active();
+        e.reset_view();
+        e.pan_by(-300.0, -400.0);
+        let view = e.view();
+        e.import_strokes(&[], &[0.0, 100.0]);
+        e.insert_vertical_space(100.0, 150.0, Instant::now());
+        e.bump_marker(Instant::now());
+        assert_eq!(e.view(), view);
     }
 
     #[test]

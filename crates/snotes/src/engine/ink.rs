@@ -25,7 +25,11 @@ const ELLIPSE_POINTS: usize = 64;
 /// Row boundaries are held by invisible one-point strokes this far left of
 /// the page. Pen input is clamped at x = 0, so no tool can reach them, but the
 /// vertical-space tool and undo/redo move them together with the ink.
-const ANCHOR_X: f64 = -1000.0;
+pub(super) const ANCHOR_X: f64 = -1000.0;
+
+/// How far the marker moves per change to a free page's images. The vertical
+/// tool ignores drags shorter than 10 units, so a step is larger.
+pub const MARKER_STEP: f64 = 20.0;
 
 /// An anchor is a short vertical line from its boundary down. It must reach
 /// further down than `layout::MAX_STAY_REACH` (so the anchor just below the
@@ -362,6 +366,47 @@ mod tests {
         assert_eq!(e.boundary_ys(), [0.0, 300.0, 650.0]);
         e.redo(Instant::now());
         assert_eq!(e.boundary_ys(), [0.0, 450.0, 800.0]);
+    }
+
+    #[test]
+    fn the_marker_moves_alone_and_undo_and_redo_carry_it() {
+        let mut e = active();
+        let ink = sample_stroke(InkTool::Pen);
+        e.import_strokes(std::slice::from_ref(&ink), &[0.0]);
+        e.bump_marker(Instant::now());
+        e.bump_marker(Instant::now());
+        assert_eq!(e.boundary_ys(), [2.0 * MARKER_STEP]);
+        assert_eq!(
+            e.export_strokes().0,
+            vec![ink.clone()],
+            "page ink did not move"
+        );
+        e.undo(Instant::now());
+        assert_eq!(e.boundary_ys(), [MARKER_STEP]);
+        e.undo(Instant::now());
+        assert_eq!(e.boundary_ys(), [0.0]);
+        e.redo(Instant::now());
+        assert_eq!(e.boundary_ys(), [MARKER_STEP]);
+        // A new change after an undo starts from where the marker is now.
+        e.bump_marker(Instant::now());
+        assert_eq!(e.boundary_ys(), [2.0 * MARKER_STEP]);
+        assert!(!e.can_redo());
+    }
+
+    #[test]
+    fn the_marker_shares_history_with_strokes_in_order() {
+        let mut e = active();
+        e.import_strokes(&[], &[0.0]);
+        e.bump_marker(Instant::now()); // paste
+        draw(&mut e, (100.0, 100.0), (300.0, 160.0)); // write
+        e.bump_marker(Instant::now()); // move
+        assert_eq!((e.export_strokes().0.len(), e.boundary_ys()[0]), (1, 40.0));
+        e.undo(Instant::now()); // the move
+        assert_eq!((e.export_strokes().0.len(), e.boundary_ys()[0]), (1, 20.0));
+        e.undo(Instant::now()); // the stroke
+        assert_eq!((e.export_strokes().0.len(), e.boundary_ys()[0]), (0, 20.0));
+        e.undo(Instant::now()); // the paste
+        assert_eq!((e.export_strokes().0.len(), e.boundary_ys()[0]), (0, 0.0));
     }
 
     #[test]

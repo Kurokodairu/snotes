@@ -11,6 +11,7 @@ use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, graphene, gsk};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Where a pasted image lands, from the page's left edge.
 const PASTE_X: f64 = 24.0;
@@ -36,7 +37,7 @@ impl Canvas {
         let imp = self.imp();
         let update = {
             let mut engine = imp.engine.borrow_mut();
-            let mut update = engine.import_strokes(&strokes, &[]);
+            let mut update = engine.import_strokes(&strokes, &[0.0]);
             update.merge(engine.reset_view());
             update
         };
@@ -47,6 +48,7 @@ impl Canvas {
         imp.active_row.set(None);
         imp.dirty.set(false);
         imp.drag.borrow_mut().take();
+        imp.selected.borrow_mut().take();
         *imp.session.borrow_mut() = None;
         *imp.free.borrow_mut() = Some(free);
         self.apply(update);
@@ -54,77 +56,145 @@ impl Canvas {
         self.queue_draw();
     }
 
-    /// Dragging moves pasted images instead of drawing.
+    /// With the Image tool, a click selects the image under the pen and a drag
+    /// moves it; with any drawing tool the pen writes as usual.
     pub fn set_move_mode(&self, on: bool) {
         self.imp().move_mode.set(on);
         self.imp().drag.borrow_mut().take();
     }
 
-    /// Paste the clipboard's image onto the open free page.
-    pub fn paste_image(&self) {
+    /// Called when the canvas wants the toolbar to show the Image tool.
+    pub fn set_image_tool_handler(&self, handler: impl Fn(bool) + 'static) {
+        *self.imp().image_tool.borrow_mut() = Some(Box::new(handler));
+    }
+
+    /// Paste the clipboard's image onto the open free page: at the pen or
+    /// cursor if `at_pointer` and it was seen on the page, else at the top of
+    /// the view.
+    pub fn paste_image(&self, at_pointer: bool) {
         if self.imp().free.borrow().is_none() {
             self.status("Pasting images works on exercise pages (New exercise)");
             return;
         }
+        let at = at_pointer
+            .then(|| self.imp().last_pointer.get())
+            .flatten()
+            .map(|(wx, wy)| self.to_page(wx, wy));
         let clipboard = self.clipboard();
         let obj = self.downgrade();
         glib::spawn_future_local(async move {
             let result = clipboard.read_texture_future().await;
             let Some(obj) = obj.upgrade() else { return };
             match result {
-                Ok(Some(texture)) => obj.place_texture(&texture),
+                Ok(Some(texture)) => obj.place_texture(&texture, at),
                 Ok(None) => obj.status("There is no image on the clipboard"),
                 Err(e) => obj.status(&format!("Could not paste: {e}")),
             }
         });
     }
 
-    fn place_texture(&self, texture: &gdk::Texture) {
+    /// Widget position to page position under the current view.
+    fn to_page(&self, wx: f64, wy: f64) -> (f64, f64) {
+        let (ox, oy, zoom) = self.imp().engine.borrow().view();
+        ((wx + ox) / zoom, (wy + oy) / zoom)
+    }
+
+    fn place_texture(&self, texture: &gdk::Texture, at: Option<(f64, f64)>) {
         let imp = self.imp();
         let png = texture.save_to_png_bytes();
         let (_, oy, zoom) = imp.engine.borrow().view();
+        let (x, y) = at.unwrap_or((PASTE_X, oy / zoom + PASTE_Y));
         let (w, h) = (texture.width(), texture.height());
         let placed = {
             let mut free = imp.free.borrow_mut();
             let Some(free) = free.as_mut() else { return };
-            free.add_image(
-                &png,
-                w.unsigned_abs(),
-                h.unsigned_abs(),
-                PASTE_X,
-                oy / zoom + PASTE_Y,
-            )
-            .map(|id| {
-                let asset = free
-                    .objects()
-                    .iter()
-                    .find(|o| o.id == id)
-                    .map(|o| o.asset.clone());
-                (id, asset)
-            })
+            free.add_image(&png, w.unsigned_abs(), h.unsigned_abs(), x, y)
+                .map(|id| {
+                    let asset = free
+                        .objects()
+                        .iter()
+                        .find(|o| o.id == id)
+                        .map(|o| o.asset.clone());
+                    (id, asset)
+                })
         };
         match placed {
-            Ok((_, Some(asset))) => {
+            Ok((id, Some(asset))) => {
                 imp.image_textures
                     .borrow_mut()
                     .insert(asset, texture.clone());
-                self.mark_dirty();
-                self.queue_draw();
-                self.status("Pasted. Use Move image to place it");
+                *imp.selected.borrow_mut() = Some(id);
+                self.commit_images();
+                // Show the Image tool, so the next drag moves what was pasted.
+                if let Some(handler) = imp.image_tool.borrow().as_ref() {
+                    handler(true);
+                }
+                self.status("Pasted. Drag to move it, Delete removes it");
             }
             Ok((_, None)) => {}
             Err(e) => self.status(&format!("Could not paste: {e}")),
         }
     }
 
-    /// One step of a drag in move mode, at widget position (wx, wy).
+    /// The images changed (paste, move, delete): make it one undo step.
+    fn commit_images(&self) {
+        let imp = self.imp();
+        if let Some(free) = imp.free.borrow_mut().as_mut() {
+            free.commit();
+        }
+        let update = imp.engine.borrow_mut().bump_marker(Instant::now());
+        self.apply(update);
+        self.queue_draw();
+    }
+
+    /// Remove the selected image (Delete key).
+    pub fn delete_selected(&self) {
+        let imp = self.imp();
+        let Some(id) = imp.selected.borrow_mut().take() else {
+            return;
+        };
+        let removed = imp
+            .free
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|free| free.remove(&id));
+        if removed {
+            self.commit_images();
+            self.status("Image removed. Undo brings it back");
+        }
+    }
+
+    /// After an engine undo or redo on a free page: show the images of the
+    /// version the marker points to.
+    pub(super) fn follow_marker(&self) {
+        let imp = self.imp();
+        let Some(y) = imp.engine.borrow().boundary_ys().first().copied() else {
+            return;
+        };
+        let mut free = imp.free.borrow_mut();
+        let Some(free) = free.as_mut() else { return };
+        if free.follow_marker(y) {
+            let mut selected = imp.selected.borrow_mut();
+            if selected
+                .as_ref()
+                .is_some_and(|id| !free.objects().iter().any(|o| o.id == *id))
+            {
+                *selected = None;
+            }
+            self.queue_draw();
+        }
+    }
+
+    /// One step of a pen or mouse press in Image mode at widget (wx, wy): a
+    /// press selects the image under it (or clears the selection) and
+    /// dragging moves the selected image.
     pub(super) fn drag_image(&self, state: PenState, wx: f64, wy: f64) {
         let imp = self.imp();
-        let (ox, oy, zoom) = imp.engine.borrow().view();
-        let (px, py) = ((wx + ox) / zoom, (wy + oy) / zoom);
+        let (px, py) = self.to_page(wx, wy);
         if state != PenState::Down {
-            if imp.drag.borrow_mut().take().is_some() {
-                self.mark_dirty();
+            let finished = imp.drag.borrow_mut().take();
+            if let Some((_, _, _, true)) = finished {
+                self.commit_images();
             }
             return;
         }
@@ -133,16 +203,22 @@ impl Canvas {
         let Some(free) = free.as_mut() else { return };
         match drag.as_mut() {
             None => {
-                if let Some(id) = free.object_at(px, py).map(|o| o.id.clone()) {
+                let hit = free.object_at(px, py).map(|o| o.id.clone());
+                *imp.selected.borrow_mut() = hit.clone();
+                if let Some(id) = hit {
                     free.raise(&id);
-                    *drag = Some((id, px, py));
+                    *drag = Some((id, px, py, false));
+                }
+                self.queue_draw();
+            }
+            Some((id, last_x, last_y, moved)) => {
+                let (dx, dy) = (px - *last_x, py - *last_y);
+                if dx != 0.0 || dy != 0.0 {
+                    free.move_object(id, dx, dy);
+                    *moved = true;
+                    (*last_x, *last_y) = (px, py);
                     self.queue_draw();
                 }
-            }
-            Some((id, last_x, last_y)) => {
-                free.move_object(id, px - *last_x, py - *last_y);
-                (*last_x, *last_y) = (px, py);
-                self.queue_draw();
             }
         }
     }

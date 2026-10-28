@@ -347,3 +347,164 @@ fn nothing_can_be_written_left_of_the_page() {
     page.draw((-60.0, y), (300.0, y));
     assert!(page.engine.export_strokes().0.is_empty());
 }
+
+/// A free page without GTK: what the canvas does for paste, move, delete,
+/// writing and undo.
+mod free_page {
+    use super::*;
+    use crate::free::FreeSession;
+
+    struct Free {
+        _tmp: tempfile::TempDir,
+        session: FreeSession,
+        engine: InkEngine,
+    }
+
+    impl Free {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut session = FreeSession::create(&tmp.path().join("exercise")).unwrap();
+            let mut engine = InkEngine::new();
+            engine.set_viewport_size(1000.0, 700.0);
+            engine.import_strokes(&session.load_strokes().unwrap(), &[0.0]);
+            engine.reset_view();
+            Self {
+                _tmp: tmp,
+                session,
+                engine,
+            }
+        }
+
+        fn paste(&mut self, png: &[u8], x: f64, y: f64) -> String {
+            let id = self.session.add_image(png, 300, 200, x, y).unwrap();
+            self.session.commit();
+            self.engine.bump_marker(Instant::now());
+            id
+        }
+
+        fn move_image(&mut self, id: &str, dx: f64, dy: f64) {
+            self.session.move_object(id, dx, dy);
+            self.session.commit();
+            self.engine.bump_marker(Instant::now());
+        }
+
+        fn delete(&mut self, id: &str) {
+            self.session.remove(id);
+            self.session.commit();
+            self.engine.bump_marker(Instant::now());
+        }
+
+        fn write(&mut self) {
+            let now = Instant::now();
+            let at = |f: f64, engine: &InkEngine| {
+                let (ox, oy, z) = engine.view();
+                PenSample {
+                    x: (700.0 + 100.0 * f) * z - ox,
+                    y: (100.0 + 10.0 * f) * z - oy,
+                    pressure: 0.5,
+                }
+            };
+            self.engine
+                .pen_proximity(at(0.0, &self.engine), PenTool::Pen, now);
+            for i in 0..=10 {
+                let sample = at(f64::from(i) / 10.0, &self.engine);
+                self.engine.pen_down(sample, PenTool::Pen, now);
+            }
+            self.engine
+                .pen_proximity(at(1.0, &self.engine), PenTool::Pen, now);
+        }
+
+        fn undo(&mut self) {
+            self.engine.undo(Instant::now());
+            self.sync();
+        }
+
+        fn redo(&mut self) {
+            self.engine.redo(Instant::now());
+            self.sync();
+        }
+
+        fn sync(&mut self) {
+            let y = self.engine.boundary_ys()[0];
+            self.session.follow_marker(y);
+        }
+
+        /// (number of images, number of strokes, x of the first image)
+        fn state(&self) -> (usize, usize, Option<f64>) {
+            (
+                self.session.objects().len(),
+                self.engine.export_strokes().0.len(),
+                self.session.objects().first().map(|o| o.x),
+            )
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_walk_through_paste_write_move_and_delete_in_order() {
+        let mut p = Free::new();
+        let a = p.paste(b"\x89PNG one", 24.0, 40.0); // 1
+        p.write(); // 2
+        p.move_image(&a, 100.0, 0.0); // 3
+        p.delete(&a); // 4
+        assert_eq!(p.state(), (0, 1, None));
+
+        p.undo(); // the delete
+        assert_eq!(p.state(), (1, 1, Some(124.0)));
+        p.undo(); // the move
+        assert_eq!(p.state(), (1, 1, Some(24.0)));
+        p.undo(); // the stroke
+        assert_eq!(p.state(), (1, 0, Some(24.0)));
+        p.undo(); // the paste
+        assert_eq!(p.state(), (0, 0, None));
+
+        p.redo();
+        assert_eq!(p.state(), (1, 0, Some(24.0)));
+        p.redo();
+        assert_eq!(p.state(), (1, 1, Some(24.0)));
+        p.redo();
+        assert_eq!(p.state(), (1, 1, Some(124.0)));
+        p.redo();
+        assert_eq!(p.state(), (0, 1, None));
+    }
+
+    #[test]
+    fn a_new_edit_after_undo_drops_what_could_have_been_redone() {
+        let mut p = Free::new();
+        let a = p.paste(b"\x89PNG one", 24.0, 40.0);
+        p.move_image(&a, 100.0, 0.0);
+        p.undo(); // back before the move
+        p.move_image(&a, 0.0, 70.0); // a different move
+        assert!(!p.engine.can_redo());
+        p.undo();
+        assert_eq!(p.session.objects()[0].y, 40.0);
+        p.redo();
+        assert_eq!(
+            (p.session.objects()[0].x, p.session.objects()[0].y),
+            (24.0, 110.0)
+        );
+    }
+
+    #[test]
+    fn writing_next_to_an_image_is_not_disturbed_by_image_changes() {
+        let mut p = Free::new();
+        p.write();
+        let before = p.engine.export_strokes().0;
+        let a = p.paste(b"\x89PNG one", 24.0, 40.0);
+        p.move_image(&a, 10.0, 10.0);
+        assert_eq!(p.engine.export_strokes().0, before, "ink did not move");
+    }
+
+    #[test]
+    fn after_undo_the_saved_page_matches_what_is_shown() {
+        let mut p = Free::new();
+        let a = p.paste(b"\x89PNG one", 24.0, 40.0);
+        p.move_image(&a, 100.0, 0.0);
+        p.undo();
+        let (strokes, _) = p.engine.export_strokes();
+        let plan = p.session.plan_save(&strokes);
+        plan.run().unwrap();
+        p.session.mark_saved(&plan);
+        let again = FreeSession::open(p.session.path()).unwrap();
+        assert_eq!(again.objects()[0].x, 24.0);
+    }
+}

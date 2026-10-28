@@ -81,6 +81,33 @@ pub fn build(canvas: &Canvas) -> gtk4::Widget {
         bar.append(&button);
     }
 
+    // The Image tool: click an image to select it, drag to move it. It is in
+    // the same group, so choosing a drawing tool leaves it.
+    let image_tool = gtk4::ToggleButton::with_label("Image");
+    if let Some(first) = &group {
+        image_tool.set_group(Some(first));
+    }
+    image_tool.connect_toggled(glib::clone!(
+        #[weak]
+        canvas,
+        move |b| {
+            if b.is_active() {
+                canvas.set_move_mode(true);
+            }
+        }
+    ));
+    bar.append(&image_tool);
+    // Pasting an image switches to the Image tool so it can be moved at once.
+    canvas.set_image_tool_handler(glib::clone!(
+        #[weak]
+        image_tool,
+        move |on| {
+            if on {
+                image_tool.set_active(true);
+            }
+        }
+    ));
+
     bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
 
     // Colour presets: another radio group.
@@ -164,18 +191,11 @@ pub fn build(canvas: &Canvas) -> gtk4::Widget {
     paste.connect_clicked(glib::clone!(
         #[weak]
         canvas,
-        move |_| canvas.paste_image()
-    ));
-    let move_image = gtk4::ToggleButton::with_label("Move image");
-    move_image.connect_toggled(glib::clone!(
-        #[weak]
-        canvas,
-        move |b| canvas.set_move_mode(b.is_active())
+        move |_| canvas.paste_image(false)
     ));
     bar.append(&import);
     bar.append(&exercise);
     bar.append(&paste);
-    bar.append(&move_image);
     bar.append(&open);
     bar.append(&export);
 
