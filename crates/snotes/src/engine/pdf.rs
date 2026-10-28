@@ -1,8 +1,8 @@
 //! PDF slides through rnote's hayro-based import. Part of the engine adapter:
+//! the only place that calls rnote's PDF code.
 
 // Not called from the canvas yet; the page session wires it in next.
 #![allow(dead_code)]
-//! the only place that calls rnote's PDF code.
 
 use rnote_engine::document::Format;
 use rnote_engine::engine::import::PdfImportPrefs;
