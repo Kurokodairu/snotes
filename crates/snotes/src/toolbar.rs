@@ -24,10 +24,8 @@ fn icon_button(icon: &str, tip: &str) -> gtk4::Button {
     button
 }
 
-/// A toggle with a label child. Not `with_label`: that adds `.text-button`,
-/// which a user's own gtk.css often styles with a priority ours cannot beat.
-fn tool_button(label: &str) -> gtk4::ToggleButton {
-    let button = gtk4::ToggleButton::new();
+fn tool_button(label: &str) -> gtk4::Button {
+    let button = gtk4::Button::new();
     button.set_child(Some(&gtk4::Label::new(Some(label))));
     button.add_css_class("tool");
     button
@@ -178,61 +176,56 @@ pub fn build(canvas: &Canvas, toggle_sidebar: impl Fn() + 'static) -> gtk4::Widg
     };
     push_style();
 
-    // Tools: one radio group.
-    let tools: [(&str, Tool); 7] = [
-        ("Pen", Tool::Pen),
-        ("Marker", Tool::Highlighter),
-        ("Eraser", Tool::Eraser),
-        ("Lasso", Tool::Lasso),
-        ("Line", Tool::Shaper(ShapeKind::Line)),
-        ("Rect", Tool::Shaper(ShapeKind::Rect)),
-        ("Oval", Tool::Shaper(ShapeKind::Ellipse)),
+    // Tools: plain buttons, with the chosen one marked by hand. Not toggle
+    // buttons: a user's gtk.css often restyles those and we cannot override it.
+    type Pick = Box<dyn Fn()>;
+    let tools: [(&str, Option<Tool>); 8] = [
+        ("Pen", Some(Tool::Pen)),
+        ("Marker", Some(Tool::Highlighter)),
+        ("Eraser", Some(Tool::Eraser)),
+        ("Lasso", Some(Tool::Lasso)),
+        ("Line", Some(Tool::Shaper(ShapeKind::Line))),
+        ("Rect", Some(Tool::Shaper(ShapeKind::Rect))),
+        ("Oval", Some(Tool::Shaper(ShapeKind::Ellipse))),
+        // The Image tool: click an image to select it, drag to move it.
+        ("Image", None),
     ];
-    let mut group: Option<gtk4::ToggleButton> = None;
-    for (label, tool) in tools {
-        let button = tool_button(label);
-        match &group {
-            Some(first) => button.set_group(Some(first)),
-            None => {
-                button.set_active(true);
-                group = Some(button.clone());
+    let buttons: Rc<Vec<gtk4::Button>> =
+        Rc::new(tools.iter().map(|(label, _)| tool_button(label)).collect());
+    let mut picks: Vec<Pick> = Vec::new();
+    for (i, (_, tool)) in tools.iter().enumerate() {
+        let (buttons, canvas, tool) = (buttons.clone(), canvas.clone(), *tool);
+        picks.push(Box::new(move || {
+            for (j, b) in buttons.iter().enumerate() {
+                if j == i {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
             }
-        }
-        let canvas = canvas.clone();
-        button.connect_toggled(move |b| {
-            if b.is_active() {
-                canvas.set_tool(tool);
+            match tool {
+                Some(tool) => canvas.set_tool(tool),
+                None => canvas.set_move_mode(true),
             }
-        });
-        bar.append(&button);
+        }));
     }
-
-    // The Image tool: click an image to select it, drag to move it. It is in
-    // the same group, so choosing a drawing tool leaves it.
-    let image_tool = tool_button("Image");
-    if let Some(first) = &group {
-        image_tool.set_group(Some(first));
+    let picks = Rc::new(picks);
+    for (i, button) in buttons.iter().enumerate() {
+        let picks = picks.clone();
+        button.connect_clicked(move |_| picks[i]());
+        bar.append(button);
     }
-    image_tool.connect_toggled(glib::clone!(
-        #[weak]
-        canvas,
-        move |b| {
-            if b.is_active() {
-                canvas.set_move_mode(true);
-            }
-        }
-    ));
-    bar.append(&image_tool);
+    buttons[0].add_css_class("active");
     // Pasting an image switches to the Image tool so it can be moved at once.
-    canvas.set_image_tool_handler(glib::clone!(
-        #[weak]
-        image_tool,
+    let image = tools.len() - 1;
+    canvas.set_image_tool_handler({
+        let picks = picks.clone();
         move |on| {
             if on {
-                image_tool.set_active(true);
+                picks[image]();
             }
         }
-    ));
+    });
 
     bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
 
