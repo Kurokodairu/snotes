@@ -2,6 +2,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 mod engine;
+mod layout;
 mod rows;
 mod snap;
 mod store;

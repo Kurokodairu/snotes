@@ -1,0 +1,302 @@
+//! Row geometry of a deck page: slide height from the PDF's aspect ratio,
+//! growth in fixed steps, tidy-up of empty extra space. Pure, no GTK or engine.
+//! Row heights are derived, never stored: only `extra_height` is saved.
+
+// Wired into the canvas in the next step.
+#![allow(dead_code)]
+
+use crate::store::RowSpec;
+
+/// Slides are scaled to this width (document units).
+pub const SLIDE_W: f64 = 520.0;
+/// Gap left of the slide; nothing can be written further left.
+pub const SLIDE_X: f64 = 20.0;
+/// Space around the slide inside its row (half above, half below).
+pub const ROW_PAD: f64 = 20.0;
+/// A row grows by this much when a stroke ends in its band (spike result).
+pub const GROWTH_STEP: f64 = 150.0;
+/// Bottom strip of a row that triggers growth (spike result).
+pub const BAND_H: f64 = 50.0;
+/// Where the writing area starts (right of the slide).
+pub const MARGIN_X: f64 = SLIDE_X + SLIDE_W + 20.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowGeom {
+    /// 1-based slide number in the deck.
+    pub slide: u32,
+    /// Slide width / height.
+    pub aspect: f64,
+    pub extra_height: f64,
+}
+
+impl RowGeom {
+    pub fn slide_height(&self) -> f64 {
+        SLIDE_W / self.aspect
+    }
+
+    pub fn height(&self) -> f64 {
+        self.slide_height() + ROW_PAD + self.extra_height
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeckLayout {
+    rows: Vec<RowGeom>,
+}
+
+/// What a growth or tidy-up changed: shift everything at or below `at` by `delta`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shift {
+    pub at: f64,
+    pub delta: f64,
+}
+
+impl DeckLayout {
+    /// `aspects[n - 1]` is the aspect ratio of slide `n`.
+    pub fn new(rows: &[RowSpec], aspects: &[f64]) -> Result<Self, String> {
+        let rows = rows
+            .iter()
+            .map(|r| {
+                let aspect = aspects
+                    .get(r.slide as usize - 1)
+                    .copied()
+                    .filter(|a| a.is_finite() && *a > 0.0)
+                    .ok_or_else(|| format!("no usable size for slide {}", r.slide))?;
+                Ok(RowGeom {
+                    slide: r.slide,
+                    aspect,
+                    extra_height: r.extra_height,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self { rows })
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn row(&self, i: usize) -> &RowGeom {
+        &self.rows[i]
+    }
+
+    pub fn top(&self, i: usize) -> f64 {
+        self.rows[..i].iter().map(RowGeom::height).sum()
+    }
+
+    pub fn bottom(&self, i: usize) -> f64 {
+        self.top(i) + self.rows[i].height()
+    }
+
+    pub fn total_height(&self) -> f64 {
+        self.rows.iter().map(RowGeom::height).sum()
+    }
+
+    /// Slide rectangle as (x, y, w, h) in page coordinates.
+    pub fn slide_rect(&self, i: usize) -> (f64, f64, f64, f64) {
+        (
+            SLIDE_X,
+            self.top(i) + ROW_PAD / 2.0,
+            SLIDE_W,
+            self.rows[i].slide_height(),
+        )
+    }
+
+    /// The row containing page y. Above the first row is row 0, below the
+    /// last is the last row, so a stroke that strays still has an owner.
+    pub fn owner_row(&self, y: f64) -> Option<usize> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let mut top = 0.0;
+        for (i, row) in self.rows.iter().enumerate() {
+            top += row.height();
+            if y < top {
+                return Some(i);
+            }
+        }
+        Some(self.rows.len() - 1)
+    }
+
+    /// The row whose growth band contains page y, if any.
+    pub fn band_at(&self, y: f64) -> Option<usize> {
+        let i = self.owner_row(y)?;
+        let bottom = self.bottom(i);
+        (y >= bottom - BAND_H && y < bottom).then_some(i)
+    }
+
+    /// Grow row `i` by one step. Rows below move down by `delta`.
+    pub fn grow(&mut self, i: usize) -> Shift {
+        let at = self.bottom(i);
+        self.rows[i].extra_height += GROWTH_STEP;
+        Shift {
+            at,
+            delta: GROWTH_STEP,
+        }
+    }
+
+    /// Row height needed so the lowest ink (relative to the row top) sits
+    /// above the growth band.
+    fn min_height(lowest_ink_rel: f64) -> f64 {
+        lowest_ink_rel + BAND_H
+    }
+
+    /// Collapse empty extra space in row `i`, whole steps at a time, never
+    /// below the lowest ink plus one band. `None` if nothing collapses.
+    pub fn tidy(&mut self, i: usize, lowest_ink_rel: Option<f64>) -> Option<Shift> {
+        let need = lowest_ink_rel.map_or(0.0, Self::min_height);
+        let before_bottom = self.bottom(i);
+        let mut removed = 0.0;
+        while self.rows[i].extra_height >= GROWTH_STEP
+            && self.rows[i].height() - GROWTH_STEP >= need
+        {
+            self.rows[i].extra_height -= GROWTH_STEP;
+            removed += GROWTH_STEP;
+        }
+        (removed > 0.0).then_some(Shift {
+            at: before_bottom,
+            delta: -removed,
+        })
+    }
+
+    /// The rows as saved in `page.json`.
+    pub fn to_specs(&self) -> Vec<RowSpec> {
+        self.rows
+            .iter()
+            .map(|r| RowSpec {
+                slide: r.slide,
+                extra_height: r.extra_height,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn specs(extra: &[f64]) -> Vec<RowSpec> {
+        extra
+            .iter()
+            .enumerate()
+            .map(|(i, e)| RowSpec {
+                slide: i as u32 + 1,
+                extra_height: *e,
+            })
+            .collect()
+    }
+
+    const WIDE: f64 = 16.0 / 9.0;
+
+    fn layout(extra: &[f64]) -> DeckLayout {
+        DeckLayout::new(&specs(extra), &vec![WIDE; extra.len()]).unwrap()
+    }
+
+    #[test]
+    fn row_height_comes_from_the_slide_aspect() {
+        let l = DeckLayout::new(&specs(&[0.0, 0.0]), &[WIDE, 4.0 / 3.0]).unwrap();
+        assert!((l.row(0).height() - (SLIDE_W * 9.0 / 16.0 + ROW_PAD)).abs() < 1e-9);
+        assert!((l.row(1).height() - (SLIDE_W * 3.0 / 4.0 + ROW_PAD)).abs() < 1e-9);
+        assert_eq!(l.top(1), l.row(0).height());
+    }
+
+    #[test]
+    fn missing_or_bad_aspect_is_an_error() {
+        assert!(DeckLayout::new(&specs(&[0.0, 0.0]), &[WIDE]).is_err());
+        assert!(DeckLayout::new(&specs(&[0.0]), &[0.0]).is_err());
+        assert!(DeckLayout::new(&specs(&[0.0]), &[f64::NAN]).is_err());
+    }
+
+    #[test]
+    fn slide_sits_inside_its_row() {
+        let l = layout(&[0.0, 300.0]);
+        let (x, y, w, h) = l.slide_rect(1);
+        assert_eq!(x, SLIDE_X);
+        assert!(y >= l.top(1) && y + h <= l.bottom(1));
+        assert_eq!(w, SLIDE_W);
+    }
+
+    #[test]
+    fn owner_row_clamps_to_the_ends() {
+        let l = layout(&[0.0, 0.0, 0.0]);
+        assert_eq!(l.owner_row(-50.0), Some(0));
+        assert_eq!(l.owner_row(l.top(1) + 1.0), Some(1));
+        assert_eq!(l.owner_row(l.total_height() + 500.0), Some(2));
+        assert_eq!(layout(&[]).owner_row(10.0), None);
+    }
+
+    #[test]
+    fn band_is_the_bottom_strip_of_one_row() {
+        let l = layout(&[0.0, 0.0]);
+        let b = l.bottom(0);
+        assert_eq!(l.band_at(b - 1.0), Some(0));
+        assert_eq!(l.band_at(b - BAND_H - 1.0), None);
+        assert_eq!(l.band_at(b + 1.0), None);
+        assert_eq!(l.band_at(l.bottom(1) - 1.0), Some(1));
+    }
+
+    #[test]
+    fn growing_shifts_rows_below_by_one_step() {
+        let mut l = layout(&[0.0, 0.0, 0.0]);
+        let (old_bottom, old_top2) = (l.bottom(0), l.top(2));
+        let shift = l.grow(0);
+        assert_eq!(
+            shift,
+            Shift {
+                at: old_bottom,
+                delta: GROWTH_STEP
+            }
+        );
+        assert_eq!(l.top(2), old_top2 + GROWTH_STEP);
+        assert_eq!(l.row(0).extra_height, GROWTH_STEP);
+    }
+
+    #[test]
+    fn grown_row_moves_its_own_band_down() {
+        let mut l = layout(&[0.0]);
+        let y = l.bottom(0) - 10.0;
+        assert_eq!(l.band_at(y), Some(0));
+        l.grow(0);
+        assert_eq!(l.band_at(y), None, "old band spot is now writing space");
+    }
+
+    #[test]
+    fn tidy_collapses_empty_space_in_whole_steps() {
+        let mut l = layout(&[450.0, 0.0]);
+        let shift = l.tidy(0, None).unwrap();
+        assert_eq!(shift.delta, -450.0);
+        assert_eq!(l.row(0).extra_height, 0.0);
+    }
+
+    #[test]
+    fn tidy_never_cuts_into_ink_or_its_band() {
+        let mut l = layout(&[450.0]);
+        let base = l.row(0).slide_height() + ROW_PAD;
+        // Ink reaches into the second step: only the third step may go.
+        let ink = base + 200.0;
+        let shift = l.tidy(0, Some(ink)).unwrap();
+        assert_eq!(shift.delta, -150.0);
+        assert!(l.row(0).height() >= ink + BAND_H);
+    }
+
+    #[test]
+    fn tidy_does_nothing_when_ink_fills_the_row() {
+        let mut l = layout(&[300.0]);
+        let ink = l.row(0).height() - BAND_H;
+        assert_eq!(l.tidy(0, Some(ink)), None);
+        assert_eq!(l.row(0).extra_height, 300.0);
+        assert_eq!(layout(&[0.0]).tidy(0, None), None);
+    }
+
+    #[test]
+    fn tidy_ignores_partial_steps() {
+        let mut l = layout(&[100.0]);
+        assert_eq!(l.tidy(0, None), None);
+    }
+
+    #[test]
+    fn specs_round_trip() {
+        let l = layout(&[0.0, 150.0, 300.0]);
+        assert_eq!(l.to_specs(), specs(&[0.0, 150.0, 300.0]));
+    }
+}
