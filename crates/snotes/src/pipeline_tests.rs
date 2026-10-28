@@ -171,6 +171,34 @@ fn a_stroke_in_the_band_grows_the_row_and_moves_the_ink_below() {
 }
 
 #[test]
+fn a_stroke_reaching_past_the_row_line_stays_with_its_slide() {
+    let mut page = Page::new(3);
+    let edge = page.session.layout.bottom(0);
+    // Starts in row 0, ends 25 units below the line (a long descender).
+    let crossing = (edge - 30.0, edge + 25.0);
+    page.draw((700.0, crossing.0), (800.0, crossing.1));
+    // Row 1's own ink, just under the line, and further down.
+    let row1_y = edge + 45.0;
+    page.draw((900.0, row1_y), (1000.0, row1_y + 10.0));
+    // Something in row 0's band makes it grow.
+    page.draw((600.0, edge - 25.0), (650.0, edge - 15.0));
+    assert_eq!(page.session.layout.row(0).extra_height, GROWTH_STEP);
+
+    let ys = page.stroke_ys();
+    assert_eq!(ys.len(), 3);
+    assert!(
+        near(ys[0], crossing.0),
+        "the crossing stroke stayed: {ys:?}"
+    );
+    assert!(near(ys[1], edge - 25.0), "{ys:?}");
+    assert!(
+        near(ys[2], row1_y + GROWTH_STEP),
+        "row 1 ink moved down: {ys:?}"
+    );
+    page.assert_layout_matches_anchors();
+}
+
+#[test]
 fn growth_and_ink_survive_save_and_reopen() {
     let mut page = Page::new(3);
     let row2_y = page.session.layout.top(2) + 80.0;

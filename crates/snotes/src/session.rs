@@ -7,7 +7,7 @@
 
 use crate::engine::ink::{InkStroke, InkTool};
 use crate::engine::pdf;
-use crate::layout::{DeckLayout, Shift};
+use crate::layout::{DeckLayout, Shift, MAX_STAY_REACH};
 use crate::store::{
     DeckRef, InkFile, PageBody, PageDir, PageFile, RowSpec, Stroke, StrokeTool, SCHEMA,
 };
@@ -185,18 +185,31 @@ impl Session {
         active_row: Option<usize>,
         strokes: impl FnOnce() -> Vec<InkStroke>,
     ) -> (Vec<Shift>, Option<usize>) {
+        // The ink is only fetched if a tidy or a growth needs it, and once.
+        let provider = std::cell::Cell::new(Some(strokes));
+        let ink = std::cell::OnceCell::new();
+        let all = || -> &Vec<InkStroke> {
+            ink.get_or_init(|| provider.take().map_or_else(Vec::new, |f| f()))
+        };
+
         let mut shifts = Vec::new();
         let row = self.layout.owner_row(y);
         if let (Some(prev), Some(row)) = (active_row, row) {
             if prev != row {
-                let lowest = lowest_ink_in_row(&self.layout, prev, &strokes());
+                let lowest = lowest_ink_in_row(&self.layout, prev, all());
                 shifts.extend(self.layout.tidy(prev, lowest));
             }
         }
         // A tidied row above moves this one up, so look the stroke end up again.
         let y_now = shifted_y(y, &shifts);
         if let Some(i) = self.layout.band_at(y_now) {
-            shifts.push(self.layout.grow(i));
+            let bottom = self.layout.bottom(i);
+            let mut shift = self.layout.grow(i);
+            // Ink that reaches below the row's bottom edge but belongs to the
+            // row (or one above) must stay with its slide, so rows below are
+            // shifted from beneath that ink, not from the edge.
+            shift.at = lowest_reach_above(all(), bottom).min(bottom + MAX_STAY_REACH);
+            shifts.push(shift);
         }
         (shifts, self.layout.owner_row(y_now))
     }
@@ -246,6 +259,16 @@ fn lowest_ink_in_row(layout: &DeckLayout, i: usize, strokes: &[InkStroke]) -> Op
         })
         .flat_map(|s| s.points.iter().map(|p| p[1] - top))
         .reduce(f64::max)
+}
+
+/// How far down the ink that starts above `edge` reaches, stroke width
+/// included (generously: the engine's bounds grow with pressure).
+fn lowest_reach_above(strokes: &[InkStroke], edge: f64) -> f64 {
+    strokes
+        .iter()
+        .filter(|s| s.points.first().is_some_and(|p| p[1] < edge))
+        .flat_map(|s| s.points.iter().map(move |p| p[1] + 2.0 * s.width + 2.0))
+        .fold(edge, f64::max)
 }
 
 /// Three decimals, like the files themselves, so a stroke that goes into the

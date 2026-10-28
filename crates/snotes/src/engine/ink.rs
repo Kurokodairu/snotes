@@ -27,6 +27,12 @@ const ELLIPSE_POINTS: usize = 64;
 /// vertical-space tool and undo/redo move them together with the ink.
 const ANCHOR_X: f64 = -1000.0;
 
+/// An anchor is a short vertical line from its boundary down. It must reach
+/// further down than `layout::MAX_STAY_REACH` (so the anchor just below the
+/// edge of a growing row always moves) and be shorter than any row (so the
+/// anchors above never move).
+const ANCHOR_LEN: f64 = 80.0;
+
 fn is_anchor(stroke: &Stroke) -> bool {
     matches!(stroke, Stroke::BrushStroke(b) if b.path.start.pos.x <= ANCHOR_X / 2.0)
 }
@@ -199,7 +205,7 @@ impl InkEngine {
             tool: InkTool::Pen,
             colour: [0.0; 4],
             width: 0.01,
-            points: vec![[ANCHOR_X, *y, 0.5]],
+            points: vec![[ANCHOR_X, *y, 0.5], [ANCHOR_X, *y + ANCHOR_LEN, 0.5]],
         });
         for (i, s) in anchors.chain(strokes.iter().cloned()).enumerate() {
             let Some(stroke) = to_rnote(&s) else {

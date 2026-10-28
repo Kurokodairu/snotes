@@ -17,6 +17,10 @@ pub const ROW_PAD: f64 = 20.0;
 pub const GROWTH_STEP: f64 = 150.0;
 /// Bottom strip of a row that triggers growth (spike result).
 pub const BAND_H: f64 = 50.0;
+/// Ink that starts in a row but reaches below its bottom edge stays with its
+/// slide when the row grows, up to this far below the edge. The engine's
+/// anchors (80 units long) rely on this being shorter than they are.
+pub const MAX_STAY_REACH: f64 = 60.0;
 /// Where the writing area starts (right of the slide).
 pub const MARGIN_X: f64 = SLIDE_X + SLIDE_W + 20.0;
 
