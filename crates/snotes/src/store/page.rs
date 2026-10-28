@@ -8,6 +8,9 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageFile {
     pub schema: u32,
+    /// Display name. Optional: a page without one shows its folder id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(flatten)]
     pub body: PageBody,
 }
@@ -74,6 +77,7 @@ impl PageFile {
             .collect();
         Self {
             schema: SCHEMA,
+            title: None,
             body: PageBody::Deck { deck, rows },
         }
     }
@@ -81,10 +85,16 @@ impl PageFile {
     pub fn new_free() -> Self {
         Self {
             schema: SCHEMA,
+            title: None,
             body: PageBody::Free {
                 objects: Vec::new(),
             },
         }
+    }
+
+    pub fn with_title(mut self, title: Option<String>) -> Self {
+        self.title = title;
+        self
     }
 
     /// Format rules: slides exist and are unique, nothing sits left of x = 0.

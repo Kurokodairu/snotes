@@ -30,6 +30,8 @@ pub struct Session {
     pdf: Arc<Vec<u8>>,
     pub layout: DeckLayout,
     deck: DeckRef,
+    /// Kept so every save writes the page's title back.
+    title: Option<String>,
     /// What is on disk, to write only what changed.
     saved_rows: Vec<RowSpec>,
     saved_ink: HashMap<u32, InkFile>,
@@ -65,8 +67,9 @@ impl SavePlan {
 }
 
 impl Session {
-    /// Create a deck page in `page_dir` from the PDF at `pdf_path`.
-    pub fn import(pdf_path: &Path, page_dir: &Path) -> Result<Self, String> {
+    /// Create a deck page in `page_dir` from the PDF at `pdf_path`, with
+    /// `title` as its display name.
+    pub fn import(pdf_path: &Path, page_dir: &Path, title: Option<String>) -> Result<Self, String> {
         let bytes = std::fs::read(pdf_path).map_err(|e| format!("cannot read PDF: {e}"))?;
         let aspects = pdf::page_aspects(&bytes)?;
         std::fs::create_dir_all(page_dir).map_err(|e| e.to_string())?;
@@ -76,7 +79,8 @@ impl Session {
             sha256: sha256_hex(&bytes),
             pages: u32::try_from(aspects.len()).map_err(|_| "too many pages")?,
             slide_width: DEFAULT_SLIDE_W,
-        });
+        })
+        .with_title(title);
         let dir = PageDir::new(page_dir);
         dir.save_page(&page).map_err(|e| e.to_string())?;
         Self::open(page_dir)
@@ -103,6 +107,7 @@ impl Session {
             pdf: Arc::new(bytes),
             layout,
             deck,
+            title: page.title,
             saved_rows: rows,
             saved_ink: HashMap::new(),
         })
@@ -110,6 +115,11 @@ impl Session {
 
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// The page was renamed on disk; later saves must keep the new title.
+    pub fn set_title(&mut self, title: Option<String>) {
+        self.title = title;
     }
 
     pub fn pdf(&self) -> Arc<Vec<u8>> {
@@ -164,6 +174,7 @@ impl Session {
         let rows = self.layout.to_specs();
         let page = (rows != self.saved_rows).then(|| PageFile {
             schema: SCHEMA,
+            title: self.title.clone(),
             body: PageBody::Deck {
                 deck: self.deck.clone(),
                 rows,
@@ -317,7 +328,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("lecture.pdf");
         fs::write(&src, test_pdf(&vec![(960, 540); pages])).unwrap();
-        let session = Session::import(&src, &tmp.path().join("page")).unwrap();
+        let session = Session::import(&src, &tmp.path().join("page"), None).unwrap();
         (tmp, session)
     }
 
@@ -349,6 +360,31 @@ mod tests {
     }
 
     #[test]
+    fn the_title_survives_saves_and_a_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("lecture.pdf");
+        fs::write(&src, test_pdf(&[(960, 540), (960, 540)])).unwrap();
+        let dir = tmp.path().join("page");
+        let mut session = Session::import(&src, &dir, Some("Phasors".into())).unwrap();
+        let title = |dir: &Path| PageDir::new(dir).load_page().unwrap().title;
+        assert_eq!(title(&dir).as_deref(), Some("Phasors"));
+
+        // A save that rewrites page.json (a row grew) keeps the title.
+        session.layout.grow(0);
+        save(&mut session, &[]);
+        assert_eq!(title(&dir).as_deref(), Some("Phasors"));
+
+        // The page is renamed on disk while open; the next save keeps that.
+        let mut page = PageDir::new(&dir).load_page().unwrap();
+        page.title = Some("Fasorer".into());
+        PageDir::new(&dir).save_page(&page).unwrap();
+        session.set_title(Some("Fasorer".into()));
+        session.layout.grow(1);
+        save(&mut session, &[]);
+        assert_eq!(title(&dir).as_deref(), Some("Fasorer"));
+    }
+
+    #[test]
     fn new_pages_use_the_default_slide_width() {
         let (_tmp, session) = imported(2);
         assert_eq!(session.layout.slide_w(), DEFAULT_SLIDE_W);
@@ -375,7 +411,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("notes.pdf");
         fs::write(&src, "hello").unwrap();
-        assert!(Session::import(&src, &tmp.path().join("page")).is_err());
+        assert!(Session::import(&src, &tmp.path().join("page"), None).is_err());
         assert!(!tmp.path().join("page/page.json").exists());
     }
 

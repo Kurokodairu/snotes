@@ -20,7 +20,7 @@ impl Page {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("lecture.pdf");
         fs::write(&src, test_pdf(&vec![(960, 540); slides])).unwrap();
-        let mut session = Session::import(&src, &tmp.path().join("page")).unwrap();
+        let mut session = Session::import(&src, &tmp.path().join("page"), None).unwrap();
         let mut engine = InkEngine::new();
         engine.set_viewport_size(1000.0, 700.0);
         let strokes = session.load_strokes().unwrap();
@@ -363,7 +363,7 @@ mod free_page {
     impl Free {
         fn new() -> Self {
             let tmp = tempfile::tempdir().unwrap();
-            let mut session = FreeSession::create(&tmp.path().join("exercise")).unwrap();
+            let mut session = FreeSession::create(&tmp.path().join("exercise"), None).unwrap();
             let mut engine = InkEngine::new();
             engine.set_viewport_size(1000.0, 700.0);
             engine.import_strokes(&session.load_strokes().unwrap(), &[0.0]);

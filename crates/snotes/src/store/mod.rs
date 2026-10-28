@@ -336,6 +336,20 @@ mod tests {
     }
 
     #[test]
+    fn a_page_title_is_optional_and_round_trips() {
+        let (_tmp, dir) = page_dir();
+        write(&dir, "page.json", DECK_V1);
+        assert_eq!(dir.load_page().unwrap().title, None, "old pages have none");
+        let page = deck(2).with_title(Some("Phasors".into()));
+        dir.save_page(&page).unwrap();
+        assert_eq!(dir.load_page().unwrap().title.as_deref(), Some("Phasors"));
+        // An untitled page writes no "title" key at all.
+        dir.save_page(&deck(2)).unwrap();
+        let text = fs::read_to_string(dir.path().join("page.json")).unwrap();
+        assert!(!text.contains("title"), "{text}");
+    }
+
+    #[test]
     fn a_nonsense_slide_width_is_rejected() {
         let (_tmp, dir) = page_dir();
         for width in [0.0, 5.0, -300.0, 100_000.0, f64::NAN] {

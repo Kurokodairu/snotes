@@ -155,7 +155,7 @@ impl Canvas {
             n += 1;
         }
         self.status("Importing…");
-        self.start_session(move || Session::import(&pdf_path, &dir).map(Opened::Deck));
+        self.start_session(move || Session::import(&pdf_path, &dir, None).map(Opened::Deck));
     }
 
     /// Open an existing page folder.
@@ -178,7 +178,7 @@ impl Canvas {
             n += 1;
         }
         self.status("Creating page…");
-        self.start_session(move || FreeSession::create(&dir).map(Opened::Free));
+        self.start_session(move || FreeSession::create(&dir, None).map(Opened::Free));
     }
 
     /// Run the slow part (reading and parsing the PDF) off the main thread.

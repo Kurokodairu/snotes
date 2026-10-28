@@ -17,6 +17,8 @@ const MAX_IMAGE_W: f64 = DEFAULT_SLIDE_W;
 
 pub struct FreeSession {
     dir: PageDir,
+    /// Kept so every save writes the page's title back.
+    title: Option<String>,
     objects: Vec<Object>,
     saved_objects: Vec<Object>,
     saved_ink: Option<InkFile>,
@@ -68,11 +70,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 impl FreeSession {
-    /// Create an empty free page in `page_dir`.
-    pub fn create(page_dir: &Path) -> Result<Self, String> {
+    /// Create an empty free page in `page_dir`, with `title` as its name.
+    pub fn create(page_dir: &Path, title: Option<String>) -> Result<Self, String> {
         std::fs::create_dir_all(page_dir).map_err(|e| e.to_string())?;
         PageDir::new(page_dir)
-            .save_page(&PageFile::new_free())
+            .save_page(&PageFile::new_free().with_title(title))
             .map_err(|e| e.to_string())?;
         Self::open(page_dir)
     }
@@ -90,6 +92,7 @@ impl FreeSession {
             .map_or(1, |n| n + 1);
         Ok(Self {
             dir,
+            title: page.title,
             saved_objects: objects.clone(),
             versions: HashMap::from([(0, objects.clone())]),
             version: 0,
@@ -102,6 +105,11 @@ impl FreeSession {
 
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// The page was renamed on disk; later saves must keep the new title.
+    pub fn set_title(&mut self, title: Option<String>) {
+        self.title = title;
     }
 
     pub fn objects(&self) -> &[Object] {
@@ -229,6 +237,7 @@ impl FreeSession {
         };
         let page = (self.objects != self.saved_objects).then(|| PageFile {
             schema: SCHEMA,
+            title: self.title.clone(),
             body: PageBody::Free {
                 objects: self.objects.clone(),
             },
@@ -301,7 +310,7 @@ mod tests {
 
     fn page() -> (tempfile::TempDir, FreeSession) {
         let tmp = tempfile::tempdir().unwrap();
-        let session = FreeSession::create(&tmp.path().join("exercise-1")).unwrap();
+        let session = FreeSession::create(&tmp.path().join("exercise-1"), None).unwrap();
         (tmp, session)
     }
 
@@ -319,6 +328,17 @@ mod tests {
             width: 2.0,
             points: vec![[x, y, 0.5], [x + 10.0, y + 4.0, 0.7]],
         }
+    }
+
+    #[test]
+    fn the_title_survives_saves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ex");
+        let mut s = FreeSession::create(&dir, Some("Exercise 3".into())).unwrap();
+        s.add_image(PNG, 100, 100, 0.0, 0.0).unwrap();
+        save(&mut s, &[]);
+        let title = PageDir::new(&dir).load_page().unwrap().title;
+        assert_eq!(title.as_deref(), Some("Exercise 3"));
     }
 
     #[test]
