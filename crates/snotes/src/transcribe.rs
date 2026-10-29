@@ -42,6 +42,91 @@ pub trait Transport {
     fn post_json(&self, url: &str, key: &str, body: &str) -> Result<String, TranscribeError>;
 }
 
+/// One POST through the `curl` binary: no HTTP dependency, TLS from the
+/// system. The key goes in through curl's stdin config, never the argument
+/// list (which any user can read in `ps`); the body, which holds only a row
+/// image, goes through a private temp file.
+pub struct Curl;
+
+impl Transport for Curl {
+    fn post_json(&self, url: &str, key: &str, body: &str) -> Result<String, TranscribeError> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let bad = |e: &dyn fmt::Display| TranscribeError::Transport(e.to_string());
+        if key.contains(['"', '\\', '\n', '\r']) {
+            return Err(TranscribeError::Transport("key has odd characters".into()));
+        }
+        let mut file = tempfile_in_runtime_dir().map_err(|e| bad(&e))?;
+        file.write_all(body.as_bytes()).map_err(|e| bad(&e))?;
+        let config = format!(
+            "url = \"{url}\"\nheader = \"Authorization: Bearer {key}\"\n\
+             header = \"Content-Type: application/json\"\n\
+             data-binary = \"@{}\"\nsilent\nmax-time = 120\n",
+            file.path.display()
+        );
+        let mut child = Command::new("curl")
+            .args(["--config", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| bad(&e))?;
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| bad(&"no stdin"))?
+            .write_all(config.as_bytes())
+            .map_err(|e| bad(&e))?;
+        let out = child.wait_with_output().map_err(|e| bad(&e))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(bad(&format!("curl: {}", err.trim())));
+        }
+        String::from_utf8(out.stdout).map_err(|e| bad(&e))
+    }
+}
+
+/// A 0600 file that is removed on drop.
+struct TempBody {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+impl std::io::Write for TempBody {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Drop for TempBody {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn tempfile_in_runtime_dir() -> std::io::Result<TempBody> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join(format!(
+        "snotes-body-{}-{}.json",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    Ok(TempBody { path, file })
+}
+
 pub struct OpenRouter<T: Transport> {
     transport: T,
     model: String,
@@ -206,6 +291,49 @@ mod tests {
             t.transcribe(b"p", None),
             Err(TranscribeError::Transport("offline".into()))
         );
+    }
+
+    #[test]
+    fn curl_posts_the_body_with_the_bearer_key() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&got).contains("{\"a\":1}") {
+                let n = c.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let reply = "{\"ok\":true}";
+            write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        let out = Curl.post_json(&url, "sk-test", "{\"a\":1}").unwrap();
+        assert_eq!(out, "{\"ok\":true}");
+        let request = server.join().unwrap().to_lowercase();
+        assert!(request.contains("authorization: bearer sk-test"));
+        assert!(request.contains("content-type: application/json"));
+    }
+
+    #[test]
+    fn curl_reports_a_refused_connection_as_a_transport_error() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        drop(l);
+        assert!(matches!(
+            Curl.post_json(&url, "k", "{}"),
+            Err(TranscribeError::Transport(_))
+        ));
     }
 
     #[test]

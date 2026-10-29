@@ -46,10 +46,44 @@ pub fn load_style() {
     }
 }
 
+/// `snotes transcribe <model> <row.png> [slide text]`: the Phase 0 OpenRouter
+/// test without a window. Prints the transcript, or the error to stderr.
+fn transcribe_cli(args: &[String]) -> i32 {
+    use transcribe::Transcriber;
+    let [model, png, rest @ ..] = args else {
+        eprintln!("usage: snotes transcribe <model> <row.png> [slide text]");
+        return 2;
+    };
+    let bytes = match std::fs::read(png) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("cannot read {png}: {e}");
+            return 1;
+        }
+    };
+    let slide = rest.first().map(String::as_str);
+    let t = transcribe::OpenRouter::from_env(transcribe::Curl, model);
+    match t.transcribe(&bytes, slide) {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 #[cfg(feature = "gui")]
 fn main() -> gtk4::glib::ExitCode {
     use gtk4::glib;
     use gtk4::prelude::*;
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("transcribe") {
+        return glib::ExitCode::from(transcribe_cli(&args[1..]) as u8);
+    }
 
     // SNOTES_NON_UNIQUE=1 keeps a test run from handing over to a running
     // instance (and from opening windows in it).
@@ -138,6 +172,10 @@ fn main() -> gtk4::glib::ExitCode {
 
 #[cfg(not(feature = "gui"))]
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("transcribe") {
+        std::process::exit(transcribe_cli(&args[1..]));
+    }
     let engine = engine::InkEngine::new();
     println!(
         "SnoteS {} (document: {:?}); build with --features gui for the window",
