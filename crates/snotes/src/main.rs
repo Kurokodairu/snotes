@@ -12,6 +12,7 @@ mod session;
 mod snap;
 mod state;
 mod store;
+mod transcribe;
 
 #[cfg(feature = "gui")]
 mod canvas;

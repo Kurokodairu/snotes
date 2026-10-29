@@ -20,6 +20,8 @@ serde_json = "1.0"
 gtk4 = { version = "0.10", optional = true }
 slotmap = "1"
 sha2 = "0.10"
+# Already in the lockfile via other crates; used to embed row images in transcription requests.
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3"
