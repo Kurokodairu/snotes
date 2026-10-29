@@ -20,6 +20,9 @@ const SECTION_JSON: &str = "section.json";
 const PAGE_JSON: &str = "page.json";
 const LIBRARY_JSON: &str = "library.json";
 const TRASH_DIR: &str = ".trash";
+const STIGNORE: &str = ".stignore";
+const STIGNORE_BODY: &str =
+    "// written by SnoteS; edit freely, it is never overwritten\n.cache\n*.snotes-tmp\n";
 const TRASH_ITEM: &str = "item";
 const TRASH_NOTE: &str = "trash.json";
 /// Where restored items go when their old place is gone.
@@ -263,6 +266,47 @@ impl Library {
             .collect();
         items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.id.cmp(&b.id)));
         items
+    }
+
+    // ---- Syncthing ---------------------------------------------------------
+
+    /// Keep derived and half-written files out of sync: `.cache` can be
+    /// rebuilt and `*.snotes-tmp` are mid-save. An existing `.stignore` is
+    /// left alone. Returns whether the file was written.
+    pub fn ensure_stignore(&self) -> Result<bool, String> {
+        let path = self.root.join(STIGNORE);
+        if path.exists() {
+            return Ok(false);
+        }
+        fs::create_dir_all(&self.root).map_err(err)?;
+        fs::write(&path, STIGNORE_BODY).map_err(err)?;
+        Ok(true)
+    }
+
+    /// Files Syncthing made when two machines changed the same file
+    /// (`name.sync-conflict-DATE-TIME-ID.ext`), anywhere below the library
+    /// except the trash. Sorted by path.
+    pub fn find_conflicts(&self) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.filter_map(Result::ok) {
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name != TRASH_DIR && name != ".cache" {
+                        walk(&path, out);
+                    }
+                } else if name.contains(".sync-conflict-") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, &mut out);
+        out.sort();
+        out
     }
 
     // ---- adopting existing folders ---------------------------------------
@@ -728,6 +772,35 @@ mod tests {
         let lib = Library::new(tmp.path().join("SnoteS"));
         fs::create_dir_all(lib.root()).unwrap();
         Lib { _tmp: tmp, lib }
+    }
+
+    #[test]
+    fn stignore_is_written_once_and_never_overwritten() {
+        let l = lib();
+        assert!(l.lib.ensure_stignore().unwrap());
+        let path = l.lib.root().join(".stignore");
+        assert!(fs::read_to_string(&path).unwrap().contains(".cache"));
+        fs::write(&path, "mine\n").unwrap();
+        assert!(!l.lib.ensure_stignore().unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
+    }
+
+    #[test]
+    fn conflicts_are_found_below_notebooks_but_not_in_trash() {
+        let l = lib();
+        let root = l.lib.root();
+        fs::create_dir_all(root.join("A/S/p1")).unwrap();
+        fs::create_dir_all(root.join(".trash/x")).unwrap();
+        fs::write(
+            root.join("A/S/p1/ink.sync-conflict-20261029-101500-ABC.json"),
+            "",
+        )
+        .unwrap();
+        fs::write(root.join("A/S/p1/ink.json"), "").unwrap();
+        fs::write(root.join(".trash/x/ink.sync-conflict-1-2-3.json"), "").unwrap();
+        let found = l.lib.find_conflicts();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("A/S/p1/ink.sync-conflict-20261029-101500-ABC.json"));
     }
 
     /// A free page (the cheapest kind to make) with an optional title.

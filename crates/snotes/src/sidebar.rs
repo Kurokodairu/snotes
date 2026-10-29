@@ -225,13 +225,20 @@ impl Sidebar {
             // line sees the real library and not an empty one.
             let result = gio::spawn_blocking(move || {
                 let _ = lib.ensure_metadata();
-                (lib.scan(), lib.list_trash())
+                let _ = lib.ensure_stignore();
+                (lib.scan(), lib.list_trash(), lib.find_conflicts().len())
             })
             .await;
-            if let Ok((snapshot, trash)) = result {
+            if let Ok((snapshot, trash, conflicts)) = result {
                 *this.inner.snapshot.borrow_mut() = snapshot;
                 *this.inner.trash.borrow_mut() = trash;
                 this.rebuild();
+                if conflicts > 0 {
+                    this.show_toast(
+                        &format!("{conflicts} Syncthing conflict file(s) in the library"),
+                        None,
+                    );
+                }
             }
             let target = first.or_else(|| this.inner.state.borrow().last_page.clone());
             if let Some(path) = target.filter(|p| p.exists()) {
