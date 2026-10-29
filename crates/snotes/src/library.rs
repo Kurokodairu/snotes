@@ -74,6 +74,41 @@ pub struct Snapshot {
     pub notebooks: Vec<Notebook>,
 }
 
+/// A page whose title, section or notebook name matched a search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub notebook: usize,
+    pub section: usize,
+    pub page: usize,
+}
+
+impl Snapshot {
+    /// Pages whose title, section name or notebook name contains every word of
+    /// `query`, ignoring case. An empty query matches nothing.
+    pub fn search(&self, query: &str) -> Vec<Hit> {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for (n, nb) in self.notebooks.iter().enumerate() {
+            for (s, sec) in nb.sections.iter().enumerate() {
+                for (p, page) in sec.pages.iter().enumerate() {
+                    let hay = format!("{} {} {}", nb.name, sec.name, page.title).to_lowercase();
+                    if words.iter().all(|w| hay.contains(w)) {
+                        hits.push(Hit {
+                            notebook: n,
+                            section: s,
+                            page: p,
+                        });
+                    }
+                }
+            }
+        }
+        hits
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrashItem {
     /// Folder name inside `.trash`.
@@ -772,6 +807,24 @@ mod tests {
         let lib = Library::new(tmp.path().join("SnoteS"));
         fs::create_dir_all(lib.root()).unwrap();
         Lib { _tmp: tmp, lib }
+    }
+
+    #[test]
+    fn search_matches_all_words_in_any_name_ignoring_case() {
+        let l = lib();
+        let nb = l.lib.create_notebook("Physics").unwrap();
+        let sec = l.lib.create_section(&nb, "Waves").unwrap();
+        for (name, date) in [("Standing Waves", "2026-10-29"), ("Optics", "2026-10-30")] {
+            let dir = l.lib.new_page_dir(&sec, name, date).unwrap();
+            page(&dir, Some(name));
+        }
+        let snap = l.lib.scan();
+        assert!(snap.search("").is_empty());
+        assert!(snap.search("   ").is_empty());
+        assert_eq!(snap.search("standing").len(), 1);
+        assert_eq!(snap.search("PHYSICS waves").len(), 2, "section name counts");
+        assert_eq!(snap.search("physics optics").len(), 1);
+        assert!(snap.search("chemistry").is_empty());
     }
 
     #[test]

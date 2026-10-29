@@ -41,6 +41,8 @@ struct Inner {
     root: gtk4::Box,
     nav: gtk4::ListBox,
     pages: gtk4::ListBox,
+    search: gtk4::SearchEntry,
+    query: RefCell<String>,
     trash_list: gtk4::ListBox,
     stack: gtk4::Stack,
     section_title: gtk4::Label,
@@ -144,7 +146,13 @@ impl Sidebar {
         let middle = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         middle.set_width_request(240);
         middle.set_hexpand(false);
+        let search = gtk4::SearchEntry::new();
+        search.set_placeholder_text(Some("Search pages"));
+        search.set_margin_start(8);
+        search.set_margin_end(8);
+        search.set_margin_bottom(4);
         middle.append(&section_title);
+        middle.append(&search);
         middle.append(&scrolled(&pages));
 
         let toast_label = label("");
@@ -171,6 +179,8 @@ impl Sidebar {
             root,
             nav,
             pages,
+            search,
+            query: RefCell::default(),
             trash_list,
             stack,
             section_title,
@@ -196,6 +206,11 @@ impl Sidebar {
             .root
             .set_visible(!sidebar.inner.state.borrow().sidebar_hidden);
         sidebar.connect_canvas(canvas);
+        let this = sidebar.clone();
+        sidebar.inner.search.connect_search_changed(move |e| {
+            *this.inner.query.borrow_mut() = e.text().to_string();
+            this.rebuild_pages();
+        });
         sidebar
     }
 
@@ -500,6 +515,26 @@ impl Sidebar {
     fn rebuild_pages(&self) {
         let list = &self.inner.pages;
         clear(list);
+        let query = self.inner.query.borrow().clone();
+        if !query.trim().is_empty() {
+            let snapshot = self.inner.snapshot.borrow().clone();
+            let hits = snapshot.search(&query);
+            self.inner
+                .section_title
+                .set_text(&format!("{} found", hits.len()));
+            let open = self.inner.open.borrow().clone();
+            for h in hits {
+                let nb = &snapshot.notebooks[h.notebook];
+                let sec = &nb.sections[h.section];
+                let page = &sec.pages[h.page];
+                let row = self.page_row(nb, sec, page);
+                list.append(&row);
+                if open.as_deref() == Some(page.path.as_path()) {
+                    list.select_row(row.downcast_ref::<gtk4::ListBoxRow>());
+                }
+            }
+            return;
+        }
         let Some((nb, sec)) = self.selected_section() else {
             self.inner.section_title.set_text("");
             return;
