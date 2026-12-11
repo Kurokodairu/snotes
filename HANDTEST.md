@@ -132,3 +132,10 @@ Needs a real key: `export OPENROUTER_API_KEY=…` before starting SnoteS (put a 
 - [ ] `transcript.md` reads well in a Markdown viewer (Obsidian): title, headings, text; the `snotes-block` comments are hidden.
 - [ ] Phase 0 test: run `snotes transcribe-page` on 10 real pages with two or three models (`SNOTES_TRANSCRIBE_MODEL=…`; delete `transcript.md` between models, or every block is "unchanged, kept"). Note misreadings.
 - [ ] Syncthing: `transcript.md` syncs like the page; if both machines transcribe the same page, a `.sync-conflict` copy may appear (known gap).
+
+## Search in slides and handwriting
+
+- [ ] Type a word from a slide into the sidebar search: under the title hits, "N places in slides and handwriting" lists the page, "Slide N · slide text" and a snippet. Tap it: the page opens scrolled to that slide.
+- [ ] With transcription on and a transcribed page: search a handwritten word. The hit says "handwriting"; tapping it opens the page there and marks the ink with a yellow box for a moment.
+- [ ] Search Norwegian words with æ, ø, å, and in upper case: they are found.
+- [ ] The first search after a start on a big library: "Searching slides and handwriting…" shows briefly, the window does not freeze. Later searches are quick (slide text is cached in `.cache/slides`).

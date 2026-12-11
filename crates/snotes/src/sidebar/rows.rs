@@ -2,7 +2,10 @@
 //! rows and the "new" rows, with their menus and drag and drop.
 
 use super::{clear, colour_class, dialogs, dot, label, this_year, Action, Sidebar};
+use crate::canvas::Reveal;
 use crate::library::{short_date, Notebook, PageEntry, PageKind, Section, Snapshot};
+use crate::search::ContentHit;
+use crate::transcript::BlockKey;
 use adw::prelude::*;
 use gtk4::{gdk, glib};
 use std::path::PathBuf;
@@ -14,6 +17,8 @@ pub(super) enum RowKind {
     /// A section header: notebook id and section id.
     Section(String, String),
     Page(PathBuf),
+    /// A search hit inside a page.
+    Found(PathBuf, crate::canvas::Reveal),
     /// A row that only holds a button.
     Other,
 }
@@ -190,7 +195,7 @@ impl Sidebar {
                 }
             } else {
                 row.set_selectable(false);
-                row.set_activatable(matches!(kind, RowKind::Section(..)));
+                row.set_activatable(matches!(kind, RowKind::Section(..) | RowKind::Found(..)));
                 list.append(&row);
             }
             kinds.push(kind);
@@ -216,6 +221,31 @@ impl Sidebar {
                     self.page_row(&snapshot, nb, sec, page, Some(&place)),
                     RowKind::Page(page.path.clone()),
                 );
+            }
+            let content = self.inner.content.borrow().clone();
+            let in_pages = match &content {
+                Some(index) => {
+                    let found = crate::search::search(index, &query);
+                    let heading = match found.len() {
+                        0 => "Nothing in slides or handwriting".to_string(),
+                        1 => "1 place in slides and handwriting".to_string(),
+                        n => format!("{n} places in slides and handwriting"),
+                    };
+                    (heading, found)
+                }
+                None => ("Searching slides and handwriting…".to_string(), Vec::new()),
+            };
+            let heading = label(&in_pages.0);
+            heading.add_css_class("dim-label");
+            heading.add_css_class("caption");
+            push(plain_row(&heading, "note-row"), RowKind::Other);
+            for hit in in_pages.1.into_iter().take(MAX_FOUND) {
+                let reveal = match (hit.key, hit.bbox) {
+                    (BlockKey::Row(n), bbox) => Reveal::Slide(n, bbox),
+                    (BlockKey::Free(_), Some(bbox)) => Reveal::Ink(bbox),
+                    (BlockKey::Free(_), None) => Reveal::Ink((0.0, 0.0, 0.0, 0.0)),
+                };
+                push(found_row(&hit), RowKind::Found(hit.page.clone(), reveal));
             }
             *self.inner.rows.borrow_mut() = kinds;
             return;
@@ -272,6 +302,7 @@ impl Sidebar {
         match kind {
             Some(RowKind::Section(nb, sec)) => self.toggle_section(&nb, &sec),
             Some(RowKind::Page(path)) => self.inner.canvas.open_page(path),
+            Some(RowKind::Found(path, reveal)) => self.inner.canvas.open_page_at(path, reveal),
             Some(RowKind::Other) | None => {}
         }
     }
@@ -577,6 +608,30 @@ impl Sidebar {
 }
 
 /// A row that only holds `child`.
+/// Search hits inside pages shown at most; more words narrow them down.
+const MAX_FOUND: usize = 50;
+
+/// A search hit inside a page: its title, where on the page, and a snippet.
+fn found_row(hit: &ContentHit) -> gtk4::ListBoxRow {
+    let text = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+    text.append(&label(&hit.title));
+    let place = label(&hit.place());
+    place.add_css_class("dim-label");
+    place.add_css_class("caption");
+    text.append(&place);
+    let snippet = label(&hit.snippet);
+    snippet.add_css_class("caption");
+    snippet.set_wrap(true);
+    snippet.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    snippet.set_lines(2);
+    snippet.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    text.append(&snippet);
+    let row = gtk4::ListBoxRow::new();
+    row.add_css_class("found-row");
+    row.set_child(Some(&text));
+    row
+}
+
 fn plain_row(child: &impl IsA<gtk4::Widget>, class: &str) -> gtk4::ListBoxRow {
     let row = gtk4::ListBoxRow::new();
     row.add_css_class(class);

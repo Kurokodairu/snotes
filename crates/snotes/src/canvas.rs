@@ -22,6 +22,18 @@ type PageProvider = Box<dyn Fn(&str) -> Result<PathBuf, String>>;
 type OpenedHandler = Box<dyn Fn(&Path)>;
 
 /// A page that has been loaded, whichever kind it is.
+/// A place on a page to show after opening it (a search hit).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reveal {
+    /// The row of this 1-based slide, with the handwriting box if known.
+    Slide(u32, Option<(f64, f64, f64, f64)>),
+    /// A box of handwriting, in page units.
+    Ink((f64, f64, f64, f64)),
+}
+
+/// How long a revealed search hit stays highlighted.
+const FOUND_FOR: std::time::Duration = std::time::Duration::from_millis(2500);
+
 enum Opened {
     Deck(Session),
     Free(FreeSession),
@@ -246,8 +258,56 @@ impl Canvas {
         self.start_session(move || Session::import(&pdf_path, &dir, Some(title)).map(Opened::Deck));
     }
 
+    /// Open a page folder (unless it is open already) and scroll to
+    /// `reveal`, highlighting the handwriting there for a moment.
+    pub fn open_page_at(&self, dir: PathBuf, reveal: Reveal) {
+        if self.page_path().as_deref() == Some(dir.as_path()) {
+            self.reveal(reveal);
+            return;
+        }
+        self.open_page(dir);
+        *self.imp().pending_reveal.borrow_mut() = Some(reveal);
+    }
+
+    /// The search hit's box that is highlighted now, if any.
+    #[cfg(test)]
+    pub fn found_box(&self) -> Option<(f64, f64, f64, f64)> {
+        *self.imp().found.borrow()
+    }
+
+    fn reveal(&self, reveal: Reveal) {
+        let imp = self.imp();
+        let (y, found) = match reveal {
+            Reveal::Ink(b) => (Some(b.1), Some(b)),
+            Reveal::Slide(n, b) => {
+                let top = imp.session.borrow().as_ref().and_then(|s| {
+                    (0..s.layout.len())
+                        .find(|&i| s.layout.row(i).slide == n)
+                        .map(|i| s.layout.top(i))
+                });
+                (b.map(|b| b.1).or(top), b)
+            }
+        };
+        let Some(y) = y else { return };
+        let found = found.filter(|b| b.2 > 0.0 && b.3 > 0.0);
+        let update = imp.engine.borrow_mut().scroll_to_doc_y(y);
+        self.apply(update);
+        *imp.found.borrow_mut() = found;
+        if found.is_some() {
+            let obj = self.downgrade();
+            glib::timeout_add_local_once(FOUND_FOR, move || {
+                if let Some(obj) = obj.upgrade() {
+                    obj.imp().found.borrow_mut().take();
+                    obj.queue_draw();
+                }
+            });
+        }
+        self.queue_draw();
+    }
+
     /// Open an existing page folder.
     pub fn open_page(&self, dir: PathBuf) {
+        self.imp().pending_reveal.borrow_mut().take();
         self.status("Opening…");
         self.start_session(move || open_any(&dir));
     }
@@ -317,6 +377,10 @@ impl Canvas {
     }
 
     fn page_opened(&self) {
+        let pending = self.imp().pending_reveal.borrow_mut().take();
+        if let Some(reveal) = pending {
+            self.reveal(reveal);
+        }
         if let (Some(path), Some(handler)) =
             (self.page_path(), self.imp().page_opened.borrow().as_ref())
         {
@@ -333,8 +397,14 @@ impl Canvas {
             match result {
                 Ok(Ok(Opened::Deck(session))) => obj.open_session(session),
                 Ok(Ok(Opened::Free(session))) => obj.open_free(session),
-                Ok(Err(e)) => obj.status(&format!("Could not open page: {e}")),
-                Err(_) => obj.status("Could not open page: internal error"),
+                Ok(Err(e)) => {
+                    obj.imp().pending_reveal.borrow_mut().take();
+                    obj.status(&format!("Could not open page: {e}"))
+                }
+                Err(_) => {
+                    obj.imp().pending_reveal.borrow_mut().take();
+                    obj.status("Could not open page: internal error")
+                }
             }
         });
     }
@@ -741,6 +811,10 @@ mod imp {
         pub(super) paper_pattern: Cell<PaperPattern>,
         pub(super) page_provider: RefCell<Option<PageProvider>>,
         pub(super) page_opened: RefCell<Option<OpenedHandler>>,
+        /// Where to scroll once the page being opened is shown.
+        pub(super) pending_reveal: RefCell<Option<super::Reveal>>,
+        /// A search hit's handwriting box, highlighted for a moment.
+        pub(super) found: RefCell<Option<(f64, f64, f64, f64)>>,
         pub(super) selection_handler: RefCell<Option<super::selection::Handler>>,
         /// What the selection handler was last told.
         pub(super) selection_shown: Cell<Option<super::selection::Bounds>>,
@@ -885,6 +959,22 @@ mod imp {
             self.draw_page(snapshot, w, h);
             if let Err(e) = self.engine.borrow().draw(snapshot, w, h) {
                 eprintln!("snapshot failed: {e}");
+            }
+            if let Some((x, y, bw, bh)) = *self.found.borrow() {
+                let (ox, oy, zoom) = self.engine.borrow().view();
+                let area = graphene::Rect::new(
+                    (x * zoom - ox) as f32,
+                    (y * zoom - oy) as f32,
+                    (bw * zoom) as f32,
+                    (bh * zoom) as f32,
+                );
+                let accent = gdk::RGBA::new(1.0, 0.8, 0.0, 0.25);
+                snapshot.append_color(&accent, &area);
+                snapshot.append_border(
+                    &gsk::RoundedRect::from_rect(area, 4.0),
+                    &[2.0; 4],
+                    &[gdk::RGBA::new(1.0, 0.65, 0.0, 0.9); 4],
+                );
             }
             snapshot.pop();
         }

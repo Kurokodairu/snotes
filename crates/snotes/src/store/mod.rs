@@ -4,7 +4,7 @@
 // Nothing opens pages yet; the canvas switches over in a later step.
 #![allow(dead_code)]
 
-mod fsio;
+pub(crate) mod fsio;
 mod ink;
 mod nav;
 mod page;

@@ -45,6 +45,9 @@ struct Inner {
     rows: RefCell<Vec<rows::RowKind>>,
     search: gtk4::SearchEntry,
     query: RefCell<String>,
+    /// Slide text and handwriting of every page, read when a search starts.
+    content: RefCell<Option<Rc<Vec<crate::search::PageText>>>>,
+    indexing: Cell<bool>,
     trash_list: gtk4::ListBox,
     stack: gtk4::Stack,
     snapshot: RefCell<Snapshot>,
@@ -194,6 +197,8 @@ impl Sidebar {
             rows: RefCell::default(),
             search,
             query: RefCell::default(),
+            content: RefCell::default(),
+            indexing: Cell::new(false),
             trash_list,
             stack,
             snapshot: RefCell::default(),
@@ -216,7 +221,13 @@ impl Sidebar {
         });
         let this = sidebar.clone();
         sidebar.inner.search.connect_search_changed(move |e| {
+            let was_empty = this.inner.query.borrow().trim().is_empty();
             *this.inner.query.borrow_mut() = e.text().to_string();
+            // A new search reads the pages again: transcripts change in the
+            // background and pages come and go.
+            if was_empty && !e.text().trim().is_empty() {
+                this.index_content();
+            }
             this.rebuild_list();
         });
         let this = sidebar.clone();
@@ -519,6 +530,28 @@ impl Sidebar {
         });
     }
 
+    /// Read the slide text and transcripts of every page on a worker, then
+    /// show the current search again with them.
+    fn index_content(&self) {
+        if self.inner.indexing.replace(true) {
+            return;
+        }
+        let this = self.clone();
+        let snapshot = self.inner.snapshot.borrow().clone();
+        let root = self.inner.lib.root().to_path_buf();
+        glib::spawn_future_local(async move {
+            let result =
+                gio::spawn_blocking(move || crate::search::build_index(&snapshot, &root)).await;
+            this.inner.indexing.set(false);
+            if let Ok(index) = result {
+                *this.inner.content.borrow_mut() = Some(Rc::new(index));
+                if !this.inner.query.borrow().trim().is_empty() {
+                    this.rebuild_list();
+                }
+            }
+        });
+    }
+
     /// Run a library operation on a worker, then rescan. Errors become a toast.
     fn run<T: Send + 'static>(
         &self,
@@ -744,6 +777,20 @@ mod screenshot {
         };
         parts.sidebar.start(Some(first));
         spin(4000);
+        if let Ok(query) = std::env::var("SNOTES_SHOT_QUERY") {
+            let block = crate::transcript::TranscriptBlock {
+                key: crate::transcript::BlockKey::Free(1),
+                hash: "00".into(),
+                bbox: (40.0, 60.0, 300.0, 80.0),
+                text: "Kirchhoffs spenningslov: summen av spenningene rundt en sløyfe er null"
+                    .into(),
+            };
+            crate::store::PageDir::new(lectures.join("2026-10-07-ac"))
+                .save_transcript(&crate::transcript::format_transcript(None, &[block]))
+                .unwrap();
+            parts.sidebar.inner.search.set_text(&query);
+            spin(1500);
+        }
         if std::env::var_os("SNOTES_SHOT_TRASH").is_some() {
             parts.sidebar.inner.stack.set_visible_child_name("trash");
             parts
@@ -828,6 +875,68 @@ mod operations {
 
     fn title(page: &Path) -> Option<String> {
         PageDir::new(page).load_page().unwrap().title
+    }
+
+    #[test]
+    #[ignore]
+    fn search_finds_handwriting_and_opens_the_page_there() {
+        adw::init().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_STATE_HOME", tmp.path().join("state"));
+        let lib = Library::new(tmp.path().join("lib"));
+        let nb = lib.create_notebook("FYS230").unwrap();
+        let lectures = lib.create_section(&nb, "Lectures").unwrap();
+        let (a, b) = (lectures.join("2026-10-05-a"), lectures.join("2026-10-07-b"));
+        FreeSession::create(&a, Some("First".into())).unwrap();
+        FreeSession::create(&b, Some("Second".into())).unwrap();
+        let bbox = (10.0, 900.0, 200.0, 60.0);
+        let block = crate::transcript::TranscriptBlock {
+            key: crate::transcript::BlockKey::Free(1),
+            hash: "00".into(),
+            bbox,
+            text: "Kirchhoffs lov".into(),
+        };
+        crate::store::PageDir::new(&b)
+            .save_transcript(&crate::transcript::format_transcript(None, &[block]))
+            .unwrap();
+
+        let parts = crate::window::assemble(lib);
+        let (canvas, sidebar) = (parts.canvas.clone(), parts.sidebar.clone());
+        let window = adw::Window::builder()
+            .default_width(1000)
+            .default_height(700)
+            .content(&parts.content)
+            .build();
+        window.present();
+        sidebar.start(Some(a.clone()));
+        spin(1500);
+        assert_eq!(canvas.page_path(), Some(a.clone()));
+
+        sidebar.inner.search.set_text("KIRCHHOFF");
+        spin(1500);
+        let found = rows::RowKind::Found(b.clone(), crate::canvas::Reveal::Ink(bbox));
+        let index = sidebar
+            .inner
+            .rows
+            .borrow()
+            .iter()
+            .position(|k| *k == found)
+            .expect("the handwriting hit is listed");
+        let row = sidebar.inner.list.row_at_index(index as i32).unwrap();
+        assert!(row.is_activatable());
+        sidebar.row_activated(&row);
+        spin(1500);
+        assert_eq!(canvas.page_path(), Some(b.clone()), "the hit's page opened");
+        assert_eq!(canvas.found_box(), Some(bbox), "the handwriting is marked");
+
+        sidebar.inner.search.set_text("");
+        spin(300);
+        assert!(!sidebar
+            .inner
+            .rows
+            .borrow()
+            .iter()
+            .any(|k| matches!(k, rows::RowKind::Found(..))));
     }
 
     #[test]

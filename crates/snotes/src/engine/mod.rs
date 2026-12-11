@@ -314,6 +314,17 @@ impl InkEngine {
         flags.into()
     }
 
+    /// Scroll so document y `y` sits a little below the top of the view,
+    /// keeping the zoom and the sideways position.
+    pub fn scroll_to_doc_y(&mut self, y: f64) -> Update {
+        let zoom = self.inner.camera.total_zoom();
+        let x = self.inner.camera.offset().x;
+        let offset = Self::clamp_offset(nalgebra::vector![x, y * zoom - 2.0 * VIEW_GUTTER]);
+        let flags = self.inner.camera_set_offset_expand(offset)
+            | self.inner.update_rendering_current_viewport();
+        flags.into()
+    }
+
     /// The page cannot be panned past its left and top edge.
     fn clamp_offset(offset: nalgebra::Vector2<f64>) -> nalgebra::Vector2<f64> {
         nalgebra::vector![offset.x.max(-VIEW_GUTTER), offset.y.max(-VIEW_GUTTER)]
@@ -998,6 +1009,19 @@ mod tests {
         // Just inside the tolerance still draws.
         stroke(&mut e, PenTool::Pen, (96.0 - 5.0, 200.0), (300.0, 200.0));
         assert_eq!(e.undo_depth(), 1);
+    }
+
+    #[test]
+    fn scroll_to_doc_y_brings_that_y_near_the_top() {
+        let mut e = InkEngine::new();
+        e.pan_by(-30.0, 0.0);
+        let (x, _, zoom) = e.view();
+        e.scroll_to_doc_y(500.0);
+        let (x2, y2, _) = e.view();
+        assert_eq!(x2, x);
+        assert!((y2 - (500.0 * zoom - 2.0 * VIEW_GUTTER)).abs() < 1e-6);
+        e.scroll_to_doc_y(0.0);
+        assert_eq!(e.view().1, -VIEW_GUTTER);
     }
 
     #[test]

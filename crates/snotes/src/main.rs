@@ -9,6 +9,7 @@ mod library;
 mod pen_stats;
 #[cfg(test)]
 mod pipeline_tests;
+mod search;
 mod session;
 mod snap;
 mod state;
