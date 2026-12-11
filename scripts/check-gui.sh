@@ -7,5 +7,5 @@ CACHE="${SNOTES_DOCKER_CACHE:-$HOME/.cache/snotes-docker-cargo}"
 mkdir -p "$CACHE"
 docker run --rm -v "$PWD":/src -v "$CACHE":/cargo \
   -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/cargo/target -w /src archlinux:latest bash -c '
-    pacman -Syu --noconfirm --needed base-devel rust gtk4 libxml2 poppler-glib alsa-lib git pkgconf clang >/dev/null
+    pacman -Syu --noconfirm --needed base-devel rust gtk4 libadwaita libxml2 poppler-glib alsa-lib git pkgconf clang >/dev/null
     cargo clippy --features gui --all-targets -- -D warnings'

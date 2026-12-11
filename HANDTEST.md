@@ -8,40 +8,91 @@ to try it on a copy of your notes).
 
 1. Start the app. Old pages from `Inbox/Lectures` and `Inbox/Exercises` appear
    under a notebook called Inbox. Nothing moved on disk.
-2. `+ Notebook`: type a name, press OK or Enter. It appears last, with a General
-   section.
-3. Notebook ⋯ then New section; section ⋯ then Rename. Folders keep their names.
-4. `+ New page` then Import PDF: the page appears in the selected section, titled
-   after the file, and opens.
-5. `+ New page` then Blank exercise page: same, as a free page.
-6. Page ⋯ then Rename, while that page is open. The list updates; write
-   something and wait for "saved": the title stays.
-7. Page ⋯ then Move to… another section, while open. It reopens there.
-8. Page ⋯ then Delete, while open. The canvas empties, a toast offers Undo.
-   Press Undo: the page is back in the list. Delete it again and use Trash then
-   Restore.
-9. Drag the ≡ handle of a page, section and notebook onto a neighbour. The order
-   changes and survives a restart.
-10. ☰ or Ctrl+B hides and shows the sidebar. Restart: the page that was open
-    reopens, and the sidebar is as you left it.
-11. Are the ⋯ and ≡ targets easy to hit with the pen? Anything too small?
+2. Open the notebook switcher at the top of the sidebar, choose New notebook…,
+   type a name, press OK or Enter. It appears last in the list, with a General
+   section, and becomes the current notebook.
+3. In the switcher menu: Rename…, Change colour…, and drag a notebook up or
+   down the list. Folders keep their names; the order survives a restart.
+4. Section row: right-click, long-press or ⋯, then Rename. Use "+ New section"
+   at the end of the list.
+5. "+ New page" under a section, then Import PDF: the page appears in that
+   section, titled after the file, and opens.
+6. "+ New page" then Blank exercise page: same, as a free page.
+7. Page menu, then Rename, while that page is open. The list updates; write
+   something and wait for "Saved": the title stays.
+8. Page menu, then Move to… another section, while open. It reopens there.
+9. Page menu, then Delete, while open. The canvas empties, a toast offers Undo.
+   Press Undo: the page is back in the list. Delete it again and use Trash at
+   the foot of the sidebar, then Restore.
+10. Drag a page row within its section, then onto another section. Drag a
+    section among sections. The order changes and survives a restart.
+11. Ctrl+B and the header button hide and show the sidebar. Restart: the page
+    that was open reopens, folded sections stay folded, and the sidebar is as
+    you left it.
+12. Is the ⋯ target easy to hit with the pen? Is long-press easy to trigger?
 
 ## Pages
 
-12. Import a lecture PDF: slides are large, rows are slide plus margin.
-13. Write in the margin down into the bottom of a row. The row grows without
+13. Import a lecture PDF: slides are large, rows are slide plus margin.
+14. Write in the margin down into the bottom of a row. The row grows without
     anything jumping under the pen; ink reaching past the line stays with its slide.
-14. Undo and redo around a growth. Move to the next row: empty extra space above
+15. Undo and redo around a growth. Move to the next row: empty extra space above
     collapses.
-15. On an exercise page: Ctrl+V pastes at the pen, the image is outlined, drag to
+16. On an exercise page: Ctrl+V pastes at the pen, the image is outlined, drag to
     move it with the Image tool, Delete removes it, Undo brings back each step.
-16. Export PDF for both kinds and open the files.
-17. Close and reopen: ink, row heights and images are as left.
+17. Export PDF for both kinds and open the files.
+18. Close and reopen: ink, row heights and images are as left.
 
-## Look and layout (style.css)
+## Look and layout (new UI)
 
-- [ ] One toolbar: sidebar, tools, colours, width, undo, redo, fit, status and the File menu fit at 1200 px without scrolling.
-- [ ] Tap every top-row and tool button with the pen and with a finger; none is hard to hit.
-- [ ] File menu (☰): Zoom in and out, Import PDF, New exercise page, Paste image, Open page folder, Export PDF all work.
-- [ ] Sidebar: notebook names are readable, each notebook has its own stripe colour, selected section and page share one tint.
-- [ ] The ⋯ and ≡ controls are visible but quiet, and still work by touch.
+- [ ] Header at full width (1200 px or more, sidebar open): sidebar toggle, tools, six colour dots, width, undo, redo and the main menu all show without clipping.
+- [ ] Narrow window (about 600 px): the colour dots fold into one button, the sidebar becomes an overlay, nothing scrolls sideways.
+- [ ] Every tool (pen, highlighter, eraser, lasso, image) and the shapes popover (line, arrow, rectangle, ellipse, axes, axes (one quadrant), 3D axes, grid): tap and use each with the pen and with a finger. None is hard to hit; the shapes icon shows the last shape picked.
+- [ ] Width button opens a slider; the pen width changes.
+- [ ] Row ⋯ menus and "+ New page" stay open until you choose something or click away; they do not close by themselves.
+- [ ] Long-press a row with the pen, then with a finger: the row menu opens.
+- [ ] Drag a row to reorder it. Drag a page onto another section: it moves there.
+- [ ] The three dialogs (Rename, Move to…, notebook Change colour…) look right and are readable in light and in dark.
+- [ ] Dark mode: paper is dark, the chip, zoom pill and sidebar are readable. White is the selected colour at start. White ink on paper is visible; switch to black by hand over a white slide.
+- [ ] Open both dark-mode exports in a PDF viewer. "Export PDF (white paper)…": white ink on paper is black, ink over a slide is unchanged, coloured ink is unchanged. "Export PDF (as shown)…": dark paper, ink as written. In the light scheme there is one "Export PDF…".
+- [ ] The highlighter is see-through: text under it stays readable.
+- [ ] Mouse: left-drag pans the page. The pen draws. Pinch zoom still works.
+- [ ] Main menu "Draw with mouse and touch" on: the mouse draws, one finger draws, pinch still zooms. Off: the mouse and one finger pan. The switch survives a restart.
+- [ ] Image tool never draws: the pen does nothing outside an image, the mouse pans, images still select and move.
+- [ ] Zoom pill (bottom-right): out, fit and in work; strokes started right next to it are not swallowed.
+- [ ] Status chip (bottom-left) shows Saved and similar, and does not cover the writing area.
+- [ ] Appearance (System, Light, Dark) in the main menu changes the look at once and survives a restart.
+- [ ] Graph shapes: draw each of arrow, axes, one-quadrant axes, 3D axes with one pen drag, and the grid with one drag: the box you drag out fills with square cells about 25 units wide, and the grid's outer edge is your box (the live preview is a plain rectangle). Each looks right, and you can then sketch a curve on the axes by hand. Undo removes a whole shape at once, and for the grid it leaves no rectangle behind.
+- [ ] Close and reopen the page: all the graph shapes are still there, the arrow keeps its head.
+- [ ] Export the page to PDF: the graph shapes appear, arrowheads included.
+- [ ] Export is portrait A4. A page with only slides fits them to the paper width. Write something far to the right of a slide (or paste a wide image): the whole export zooms out so it reaches the right edge with a small margin, on every page, and nothing is cut off.
+- [ ] Second pen button: hold it and drag around some ink (the eraser button still erases). The ink is selected, nothing is drawn, and the toolbar's highlighted tool does not change. Drag the selection with the plain pen tip; tap outside it to let go, then the pen writes again. If nothing happens, start with `SNOTES_LOG_PEN=1` and send what it prints for the button (lines with `button=` and `modifiers=`).
+- [ ] Exercise page: the "Paste an image" hint is gone after the first stroke or image, and is back when the page is empty again (undo everything).
+
+## Pen presets, custom colour, squared paper
+
+- [ ] Tap each of the four presets (three pens, yellow highlighter): the tool pill, the colour dots and the width dot all change to match, and the preset is marked. Write a stroke with each.
+- [ ] After a preset, change the colour, the width or the tool by hand: the preset mark goes away. Pick the same tool again: it stays.
+- [ ] Long press a preset with the pen, then with a finger (and right-click with the mouse): a small menu opens. "Save current pen here" stores the current pen (change colour and width first); "Reset" restores the default. The tap that ends the long press must not also select the preset.
+- [ ] Quit and restart: the saved presets and the custom colour are still there. Switch between light and dark: the default pens (no saved colour) flip between black and white.
+- [ ] Custom colour: tap the rainbow swatch, pick a colour; it becomes the pen colour and fills the swatch. Tap it again: same colour. Long press it: the dialog reopens. Do all of this in the wide header and in the folded form (window narrower than 1280 px: one button opens presets above the dots).
+- [ ] Is the unfolded header clipped anywhere between 1280 px and 1400 px wide with the sidebar open?
+- [ ] Menu, Paper, Squared: both page kinds show thin squares in light and in dark. They are quiet enough to write over, stay put while you pan and zoom, are not left of the page edge, and are covered by slides and pasted images. Zoom far out: lines thin out instead of turning into grey. Plain turns them off; the choice survives a restart.
+- [ ] Export a squared page to PDF: no squares in the file (view setting only).
+
+
+## Selection
+
+- [ ] Lasso tool: draw a freehand loop around some ink. The ink is selected (frame with resize and rotate nodes) and a small bar appears above it. Same with the pen's second button held, from any tool, which keeps the toolbar's tool.
+- [ ] Drag the selection with the pen tip, resize it by a corner and rotate it by the round node. The bar disappears while the pen is down and comes back at pen-up, on the new place. Tap outside: the selection and the bar go away and the pen writes again.
+- [ ] The bar does not swallow strokes: write right beside it and under it. Near the top of the page it sits below the selection instead; a selection that fills the screen puts it over the top edge.
+- [ ] Bar buttons, each at least finger sized with a tooltip: Colour (six presets, plus the custom colour if set; a highlighter stays see-through), Thinner and Thicker (each press scales by 0.8 and 1.25), Duplicate, Copy, Cut, Delete.
+- [ ] A width or colour change takes two undos (known limit): one brings back the old strokes, the next removes the new ones. Check the page is right after each.
+- [ ] Duplicate a highlighter stroke: the copy is translucent but sits in the pen layer (over text, not under).
+- [ ] Copy on one page, open another page, Ctrl+V: the ink lands at the pen or cursor and is selected with the bar on it. Menu "Paste" lands it near where it was copied. Copy from a lecture page and paste on an exercise page and back.
+- [ ] Lecture page: paste or duplicate ink so it ends in the bottom 50 units of a row: the row grows like after a normal stroke, and the page autosaves ("Saved").
+- [ ] If the Rnote app is installed: copy strokes in Rnote, paste in SnoteS; and the other way round.
+- [ ] Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+D and Delete (or BackSpace) with ink selected. With the sidebar search box focused, Ctrl+C, Ctrl+V and BackSpace edit the text and leave the page alone.
+- [ ] With a pasted image selected (Image tool) and no ink selection, Delete still removes the image. Ctrl+V with an image on the clipboard still pastes it on exercise pages.
+- [ ] Undo and redo after each action bring the selection and the ink back in step. Escape releases the selection and the toolbar's tool draws again at once (with the Lasso tool, the lasso stays).
+- [ ] With ink selected, resize the window (or tile it): the bar stays above the selection and inside the canvas.

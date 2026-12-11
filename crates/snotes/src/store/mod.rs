@@ -13,7 +13,8 @@ mod page;
 pub use ink::{InkFile, Stroke, StrokeTool};
 #[allow(unused_imports)]
 pub use nav::{
-    clean_name, is_valid_id, ItemKind, LibraryFile, NotebookFile, SectionFile, TrashNote,
+    clean_name, is_valid_id, ItemKind, LibraryFile, NotebookFile, SectionFile, TrashNote, NAME_MAX,
+    NOTEBOOK_COLOURS,
 };
 #[allow(unused_imports)]
 pub use page::{DeckRef, Object, ObjectKind, PageBody, PageFile, RowSpec};
@@ -23,7 +24,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Current schema of every JSON file. Bump with a migration and a test.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -179,12 +180,17 @@ fn read_versioned<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Stor
     Ok(serde_json::from_value(value)?)
 }
 
-/// Upgrade `value` from schema `from` to [`SCHEMA`], one step at a time.
-/// Schema 1 is the first release, so there is nothing to migrate yet; add one
-/// `match` arm and a fixture test per bump.
-fn migrate(_value: &mut serde_json::Value, from: u32) -> Result<(), StoreError> {
+/// Upgrade `value` from schema `from` to [`SCHEMA`], one step at a time. Add
+/// one `match` arm and a fixture test per bump.
+///
+/// 1 to 2: `notebook.json` gained the optional `colour`. No file needs
+/// rewriting; only the number changes.
+fn migrate(value: &mut serde_json::Value, from: u32) -> Result<(), StoreError> {
     match from {
-        SCHEMA => Ok(()),
+        1 | SCHEMA => {
+            value["schema"] = SCHEMA.into();
+            Ok(())
+        }
         other => Err(StoreError::Invalid(format!("unknown schema {other}"))),
     }
 }

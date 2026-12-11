@@ -17,9 +17,15 @@ mod transcribe;
 #[cfg(feature = "gui")]
 mod canvas;
 #[cfg(feature = "gui")]
+mod icons;
+#[cfg(feature = "gui")]
+mod selection_bar;
+#[cfg(feature = "gui")]
 mod sidebar;
 #[cfg(feature = "gui")]
 mod toolbar;
+#[cfg(feature = "gui")]
+mod window;
 
 /// The library folder: `$SNOTES_ROOT`, else `~/Documents/SnoteS`.
 #[cfg(feature = "gui")]
@@ -32,7 +38,10 @@ fn library_root() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("SnoteS"))
 }
 
-/// Loads the one stylesheet for the whole app.
+/// Loads the one stylesheet for the whole app. It only styles SnoteS's own
+/// classes, and sits just above the user's `gtk.css` so a desktop theme that
+/// restyles rows or header buttons cannot bend the layout; colours still come
+/// from the theme's named colours.
 #[cfg(feature = "gui")]
 pub fn load_style() {
     if let Some(display) = gtk4::gdk::Display::default() {
@@ -41,7 +50,7 @@ pub fn load_style() {
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            gtk4::STYLE_PROVIDER_PRIORITY_USER + 1,
         );
     }
 }
@@ -77,8 +86,8 @@ fn transcribe_cli(args: &[String]) -> i32 {
 
 #[cfg(feature = "gui")]
 fn main() -> gtk4::glib::ExitCode {
+    use adw::prelude::*;
     use gtk4::glib;
-    use gtk4::prelude::*;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("transcribe") {
@@ -92,79 +101,24 @@ fn main() -> gtk4::glib::ExitCode {
     } else {
         gtk4::gio::ApplicationFlags::empty()
     };
-    let app = gtk4::Application::builder()
-        .application_id("dev.snotes.Spike")
+    let app = adw::Application::builder()
+        .application_id("dev.snotes.SnoteS")
         .flags(flags)
         .build();
     app.connect_activate(|app| {
+        gtk4::Window::set_default_icon_name("dev.snotes.SnoteS");
         // Starting the app again focuses the window it already has.
         if let Some(window) = app.active_window() {
             window.present();
             return;
         }
-        load_style();
-        let canvas = canvas::Canvas::new();
-        let sidebar = sidebar::Sidebar::new(library::Library::new(library_root()), &canvas);
-        let layout = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        layout.append(&toolbar::build(&canvas, {
-            let sidebar = sidebar.clone();
-            move || sidebar.toggle()
-        }));
-        let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        body.append(sidebar.widget());
-        body.append(&canvas);
-        layout.append(&body);
-        layout.append(sidebar.toast_widget());
-        let window = gtk4::ApplicationWindow::builder()
-            .application(app)
-            .title("SnoteS")
-            .default_width(1200)
-            .default_height(750)
-            .child(&layout)
-            .build();
-        sidebar.watch_window(window.upcast_ref());
-        let keys = gtk4::EventControllerKey::new();
-        keys.connect_key_pressed(glib::clone!(
-            #[weak]
-            canvas,
-            #[strong]
-            sidebar,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
-            move |_, key, _, modifiers| {
-                use gtk4::gdk::Key;
-                let ctrl = modifiers.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-                let shift = modifiers.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
-                match key {
-                    Key::b | Key::B if ctrl => sidebar.toggle(),
-                    Key::v | Key::V if ctrl => canvas.paste_image(true),
-                    Key::z | Key::Z if ctrl && shift => canvas.redo(),
-                    Key::z | Key::Z if ctrl => canvas.undo(),
-                    Key::y | Key::Y if ctrl => canvas.redo(),
-                    Key::plus | Key::equal | Key::KP_Add if ctrl => canvas.zoom_step(1.25),
-                    Key::minus | Key::KP_Subtract if ctrl => canvas.zoom_step(0.8),
-                    Key::_0 | Key::KP_0 if ctrl => canvas.fit_view(),
-                    Key::Delete | Key::BackSpace => canvas.delete_selected(),
-                    _ => return glib::Propagation::Proceed,
-                }
-                glib::Propagation::Stop
-            }
-        ));
-        window.add_controller(keys);
-        window.connect_close_request(glib::clone!(
-            #[weak]
-            canvas,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
-            move |_| {
-                canvas.save_blocking();
-                glib::Propagation::Proceed
-            }
-        ));
+        let (window, parts) = window::build(app, library::Library::new(library_root()));
         window.present();
         // `snotes lecture.pdf` imports it into the selected section;
         // `snotes <page folder>` opens that page; else the last page opens.
-        sidebar.start(std::env::args_os().nth(1).map(std::path::PathBuf::from));
+        parts
+            .sidebar
+            .start(std::env::args_os().nth(1).map(std::path::PathBuf::from));
     });
     // Arguments are handled in `connect_activate`; GIO must not treat them as files.
     app.run_with_args::<&str>(&[])

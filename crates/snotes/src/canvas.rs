@@ -5,6 +5,7 @@ use crate::engine::pdf;
 use crate::engine::{InkEngine, PenSample, PenTool, Rgba, Tool, Update};
 use crate::free::{FreeSavePlan, FreeSession};
 use crate::session::{SavePlan, Session};
+use crate::state::PaperPattern;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, gio, glib, graphene, gsk, Native};
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod free;
+mod selection;
 
 type StatusHandler = Box<dyn Fn(&str)>;
 type ToolHandler = Box<dyn Fn(bool)>;
@@ -55,6 +57,54 @@ impl Clone for Plan {
     }
 }
 
+/// Colours of everything under the ink, for white or dark paper.
+pub(crate) struct PaperLook {
+    pub surround: gdk::RGBA,
+    pub paper: gdk::RGBA,
+    pub hint: gdk::RGBA,
+    /// Outline of slides and images.
+    pub edge: gdk::RGBA,
+    /// The line under each row.
+    pub line: gdk::RGBA,
+    /// A slide that is still being rendered.
+    pub placeholder: gdk::RGBA,
+    /// The lines of squared paper.
+    pub squares: gdk::RGBA,
+}
+
+impl PaperLook {
+    pub fn new(dark: bool) -> Self {
+        if dark {
+            let (r, g, b) = crate::export::DARK_PAPER;
+            Self {
+                surround: gdk::RGBA::new(0.075, 0.075, 0.085, 1.0),
+                paper: gdk::RGBA::new(r as f32, g as f32, b as f32, 1.0),
+                hint: gdk::RGBA::new(0.62, 0.62, 0.68, 1.0),
+                edge: gdk::RGBA::new(1.0, 1.0, 1.0, 0.16),
+                line: gdk::RGBA::new(1.0, 1.0, 1.0, 0.10),
+                placeholder: gdk::RGBA::new(0.20, 0.20, 0.22, 1.0),
+                squares: gdk::RGBA::new(0.62, 0.70, 0.90, 0.10),
+            }
+        } else {
+            Self {
+                surround: gdk::RGBA::new(0.925, 0.925, 0.935, 1.0),
+                paper: gdk::RGBA::WHITE,
+                hint: gdk::RGBA::new(0.4, 0.4, 0.45, 1.0),
+                edge: gdk::RGBA::new(0.0, 0.0, 0.0, 0.14),
+                line: gdk::RGBA::new(0.0, 0.0, 0.0, 0.08),
+                placeholder: gdk::RGBA::new(0.95, 0.95, 0.97, 1.0),
+                squares: gdk::RGBA::new(0.40, 0.52, 0.78, 0.22),
+            }
+        }
+    }
+}
+
+/// Side of a square of the squared paper, in document units (the grid
+/// shape's cell size).
+const SQUARE: f64 = 25.0;
+/// Squares smaller than this many screen pixels are thinned out.
+const SQUARE_MIN_PX: f64 = 6.0;
+
 /// Writing margin shown beside the slide when a page is fitted to the window.
 const FIT_MARGIN_W: f64 = 500.0;
 /// Document units that span the window when a free page is fitted.
@@ -82,6 +132,18 @@ impl Canvas {
         self.imp().move_mode.set(false);
         let update = self.imp().engine.borrow_mut().set_tool(tool);
         self.apply(update);
+    }
+
+    /// Whether the mouse and one finger draw (else they move the page).
+    pub fn set_pointer_draw(&self, on: bool) {
+        self.imp().pointer_draw.set(on);
+    }
+
+    /// Plain or squared paper for all pages. A view setting only: nothing is
+    /// stored in the page and the PDF export is unchanged.
+    pub fn set_paper_pattern(&self, pattern: PaperPattern) {
+        self.imp().paper_pattern.set(pattern);
+        self.queue_draw();
     }
 
     pub fn set_pen_style(&self, colour: Rgba, width: f64) {
@@ -119,6 +181,16 @@ impl Canvas {
             f64::from(self.width()) / 2.0,
             f64::from(self.height()) / 2.0,
         );
+    }
+
+    /// Dark or white paper. A view setting only: nothing is stored.
+    pub fn set_dark(&self, dark: bool) {
+        self.imp().dark.set(dark);
+        self.queue_draw();
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.imp().dark.get()
     }
 
     /// Called with a short message about what is happening to the page.
@@ -267,10 +339,6 @@ impl Canvas {
             }
         };
         let imp = self.imp();
-        let name = session
-            .path()
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let update = {
             let mut engine = imp.engine.borrow_mut();
             let mut update = engine.import_strokes(&strokes, &session.boundaries());
@@ -286,7 +354,7 @@ impl Canvas {
         imp.image_textures.borrow_mut().clear();
         *imp.session.borrow_mut() = Some(session);
         self.apply(update);
-        self.status(&format!("{name} — saved"));
+        self.status("Saved");
         self.queue_draw();
         self.page_opened();
     }
@@ -294,10 +362,16 @@ impl Canvas {
     /// A stroke ended in a row's growth band: grow it by one step.
     /// Leaving a row tidies the extra space it left empty.
     fn after_stroke(&self) {
-        let imp = self.imp();
-        let Some((_, y)) = imp.engine.borrow_mut().take_stroke_end() else {
+        let Some((_, y)) = self.imp().engine.borrow_mut().take_stroke_end() else {
             return;
         };
+        self.grow_rows_at(y);
+    }
+
+    /// Ink ended at page height `y` (a stroke's last point, or the bottom of
+    /// pasted ink): tidy the row the pen left and grow the row `y` is in.
+    fn grow_rows_at(&self, y: f64) {
+        let imp = self.imp();
         let mut guard = imp.session.borrow_mut();
         let Some(session) = guard.as_mut() else {
             return;
@@ -395,8 +469,7 @@ impl Canvas {
     }
 
     fn status_saved(&self) {
-        let name = self.page_name().unwrap_or_default();
-        self.status(&format!("{name} — saved"));
+        self.status("Saved");
     }
 
     fn has_page(&self) -> bool {
@@ -440,15 +513,17 @@ impl Canvas {
     }
 
     /// Export the open page to a PDF file, off the main thread.
-    pub fn export_pdf(&self, dest: PathBuf) {
+    pub fn export_pdf(&self, dest: PathBuf, paper: crate::export::Paper) {
         let imp = self.imp();
         let (strokes, _) = imp.engine.borrow().export_strokes();
         let job: Box<dyn FnOnce() -> Result<(), String> + Send> =
             if let Some(session) = imp.session.borrow().as_ref() {
                 let (pdf_bytes, layout) = (session.pdf(), session.layout.clone());
                 let target = dest.clone();
-                Box::new(move || crate::export::export_pdf(&pdf_bytes, &layout, &strokes, &target))
-            } else if let Some(job) = self.free_export_job(strokes, dest.clone()) {
+                Box::new(move || {
+                    crate::export::export_pdf(&pdf_bytes, &layout, &strokes, &target, paper)
+                })
+            } else if let Some(job) = self.free_export_job(strokes, dest.clone(), paper) {
                 job
             } else {
                 self.status("Nothing to export: open a page first");
@@ -561,6 +636,7 @@ impl Canvas {
         if update.modified && self.has_page() {
             self.mark_dirty();
         }
+        self.notify_selection();
     }
 }
 
@@ -598,6 +674,9 @@ mod imp {
     pub struct Canvas {
         pub(super) engine: RefCell<InkEngine>,
         pub(super) pen_state: Cell<PenState>,
+        /// A stylus side button (button 2 or 3) is held. It turns the stroke
+        /// into a selection, like OneNote's second pen button.
+        pub(super) side_button: Cell<bool>,
         /// Print every raw pen event to stderr (set `SNOTES_LOG_PEN=1`).
         pub(super) log_pen: Cell<bool>,
         /// Last cumulative drag offset / pinch scale, to turn them into deltas.
@@ -610,6 +689,10 @@ mod imp {
         pub(super) image_textures: RefCell<HashMap<String, gdk::Texture>>,
         /// Dragging moves pasted images instead of drawing.
         pub(super) move_mode: Cell<bool>,
+        /// Mouse and touch draw like the pen (default: they pan).
+        pub(super) pointer_draw: Cell<bool>,
+        /// Last widget position of a mouse drag that moves the page.
+        pub(super) pan_last: Cell<Option<(f64, f64)>>,
         /// The image being dragged: its id, the last pointer position (page
         /// units) and whether it has moved.
         pub(super) drag: RefCell<Option<(String, f64, f64, bool)>>,
@@ -630,8 +713,14 @@ mod imp {
         pub(super) saving: Cell<bool>,
         pub(super) save_timer: RefCell<Option<glib::SourceId>>,
         pub(super) status: RefCell<Option<StatusHandler>>,
+        /// Dark paper (the dark colour scheme). Ink is drawn as stored.
+        pub(super) dark: Cell<bool>,
+        pub(super) paper_pattern: Cell<PaperPattern>,
         pub(super) page_provider: RefCell<Option<PageProvider>>,
         pub(super) page_opened: RefCell<Option<OpenedHandler>>,
+        pub(super) selection_handler: RefCell<Option<super::selection::Handler>>,
+        /// What the selection handler was last told.
+        pub(super) selection_shown: Cell<Option<super::selection::Bounds>>,
     }
 
     #[glib::object_subclass]
@@ -679,7 +768,8 @@ mod imp {
             obj.add_controller(controller);
 
             // Touch navigation: one finger pans, two fingers pinch-zoom.
-            // Both are touch-only, so the pen never triggers them.
+            // Both are touch-only, so the pen never triggers them. With
+            // "draw with touch" one finger draws, so it must not pan.
             let drag = gtk4::GestureDrag::new();
             drag.set_touch_only(true);
             drag.connect_drag_update(glib::clone!(
@@ -687,7 +777,9 @@ mod imp {
                 obj,
                 move |_, x, y| {
                     let (lx, ly) = obj.imp().drag_last.replace((x, y));
-                    obj.pan_by(x - lx, y - ly);
+                    if !obj.imp().pointer_draw.get() {
+                        obj.pan_by(x - lx, y - ly);
+                    }
                 }
             ));
             drag.connect_drag_begin(glib::clone!(
@@ -752,6 +844,15 @@ mod imp {
             drop(engine);
             obj.apply(update);
             obj.apply(update2);
+            // The selection's bar is placed against the canvas's edges: have
+            // it placed again, once this allocation is over.
+            if self.selection_shown.get().is_some() {
+                let obj = obj.clone();
+                glib::idle_add_local_once(move || {
+                    obj.imp().selection_shown.set(None);
+                    obj.notify_selection();
+                });
+            }
         }
 
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
@@ -773,10 +874,8 @@ mod imp {
             let rect = |x: f64, y: f64, w: f64, h: f64| {
                 graphene::Rect::new(x as f32, y as f32, w as f32, h as f32)
             };
-            snapshot.append_color(
-                &gdk::RGBA::new(0.90, 0.90, 0.92, 1.0),
-                &rect(0.0, 0.0, w, h),
-            );
+            let look = PaperLook::new(self.dark.get());
+            snapshot.append_color(&look.surround, &rect(0.0, 0.0, w, h));
 
             if self.free.borrow().is_some() {
                 self.draw_free(snapshot, w, h);
@@ -785,19 +884,21 @@ mod imp {
             let session = self.session.borrow();
             let Some(session) = session.as_ref() else {
                 let sheet = rect(-ox, -oy, w + ox, h + oy);
-                snapshot.append_color(&gdk::RGBA::WHITE, &sheet);
+                snapshot.append_color(&look.paper, &sheet);
+                self.draw_squares(snapshot, &look, (w, h), (ox, oy, zoom), h + oy);
                 let hint = self
                     .obj()
                     .create_pango_layout(Some("Import a PDF or open a page to start."));
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(40.0, 40.0));
-                snapshot.append_layout(&hint, &gdk::RGBA::new(0.4, 0.4, 0.45, 1.0));
+                snapshot.append_layout(&hint, &look.hint);
                 snapshot.restore();
                 return;
             };
             let layout = &session.layout;
             let page_h = layout.total_height() * zoom;
-            snapshot.append_color(&gdk::RGBA::WHITE, &rect(-ox, -oy, w + ox, page_h));
+            snapshot.append_color(&look.paper, &rect(-ox, -oy, w + ox, page_h));
+            self.draw_squares(snapshot, &look, (w, h), (ox, oy, zoom), page_h);
 
             // Rows in view, and a margin of rows whose slides stay in memory.
             let (top_doc, bottom_doc) = (oy / zoom, (oy + h) / zoom);
@@ -823,17 +924,14 @@ mod imp {
             snapshot.save();
             snapshot.translate(&graphene::Point::new(-ox as f32, -oy as f32));
             snapshot.scale(zoom as f32, zoom as f32);
-            let edge = gdk::RGBA::new(0.45, 0.45, 0.55, 0.7);
-            let line = gdk::RGBA::new(0.2, 0.4, 0.8, 0.35);
+            let (edge, line) = (look.edge, look.line);
             for &i in &visible {
                 let slide = layout.row(i).slide;
                 let (x, y, sw, sh) = layout.slide_rect(i);
                 let slide_rect = rect(x, y, sw, sh);
                 match self.slides.borrow().get(&slide) {
                     Some((texture, _)) => snapshot.append_texture(texture, &slide_rect),
-                    None => {
-                        snapshot.append_color(&gdk::RGBA::new(0.95, 0.95, 0.97, 1.0), &slide_rect)
-                    }
+                    None => snapshot.append_color(&look.placeholder, &slide_rect),
                 }
                 self.request_slide(slide, scale);
                 snapshot.append_border(
@@ -844,6 +942,53 @@ mod imp {
                 snapshot.append_color(&line, &rect(0.0, layout.bottom(i) - 1.0, 4000.0, 1.0));
             }
             snapshot.restore();
+        }
+
+        /// Squared paper over the sheet, in widget pixels. `view` is the
+        /// engine's (x offset, y offset, zoom); `sheet_bottom` is the paper's
+        /// bottom edge in the same pixels as the offsets. Lines are anchored to
+        /// the document origin, stay on the paper (right of x = 0, below
+        /// y = 0, above the sheet's end) and only the ones in view are drawn.
+        /// Painted before slides and images, which cover them.
+        pub(super) fn draw_squares(
+            &self,
+            snapshot: &gtk4::Snapshot,
+            look: &PaperLook,
+            size: (f64, f64),
+            view: (f64, f64, f64),
+            sheet_bottom: f64,
+        ) {
+            if self.paper_pattern.get() != PaperPattern::Squared {
+                return;
+            }
+            let (w, h) = size;
+            let (ox, oy, zoom) = view;
+            let mut step = SQUARE * zoom;
+            while step < SQUARE_MIN_PX {
+                step *= 2.0;
+            }
+            // Paper in widget pixels.
+            let (left, top) = ((-ox).max(0.0), (-oy).max(0.0));
+            let bottom = (sheet_bottom - oy).min(h);
+            if bottom <= top || w <= left {
+                return;
+            }
+            let rect = |x: f64, y: f64, w: f64, h: f64| {
+                graphene::Rect::new(x as f32, y as f32, w as f32, h as f32)
+            };
+            // Whole pixels so the lines stay crisp.
+            let mut i = (ox / step).ceil().max(0.0);
+            while i * step - ox < w {
+                let x = (i * step - ox).round();
+                snapshot.append_color(&look.squares, &rect(x, top, 1.0, bottom - top));
+                i += 1.0;
+            }
+            let mut j = (oy / step).ceil().max(0.0);
+            while j * step - oy < bottom {
+                let y = (j * step - oy).round();
+                snapshot.append_color(&look.squares, &rect(left, y, w - left, 1.0));
+                j += 1.0;
+            }
         }
 
         /// Render a slide in the background; the texture appears when ready.
@@ -898,11 +1043,24 @@ mod imp {
         fn handle_event(&self, event: &gdk::Event) -> glib::Propagation {
             let now = Instant::now();
             let stylus = event.device_tool().is_some();
-            let tool = match event.device_tool().map(|t| t.tool_type()) {
+            let mut tool = match event.device_tool().map(|t| t.tool_type()) {
                 Some(gdk::DeviceToolType::Eraser) => PenTool::Eraser,
                 _ => PenTool::Pen,
             };
+            let side_mask = gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK;
+            let button = event.downcast_ref::<gdk::ButtonEvent>().map(|b| b.button());
+            let is_side =
+                |b: Option<u32>| matches!(b, Some(gdk::BUTTON_MIDDLE | gdk::BUTTON_SECONDARY));
             let mut state = self.pen_state.get();
+            let kind = event.event_type();
+            let touch = matches!(
+                kind,
+                gdk::EventType::TouchBegin
+                    | gdk::EventType::TouchUpdate
+                    | gdk::EventType::TouchEnd
+                    | gdk::EventType::TouchCancel
+            );
+            let mouse = !stylus && !touch;
 
             use gdk::EventType as E;
             match event.event_type() {
@@ -920,15 +1078,25 @@ mod imp {
                     }
                 }
                 E::ButtonPress => {
-                    if event.downcast_ref::<gdk::ButtonEvent>().map(|b| b.button())
-                        != Some(gdk::BUTTON_PRIMARY)
-                    {
+                    if stylus && is_side(button) {
+                        // The barrel button only changes what the next touch does.
+                        self.side_button.set(true);
+                        self.log_button(event, button);
+                        return glib::Propagation::Stop;
+                    }
+                    if button != Some(gdk::BUTTON_PRIMARY) {
                         return glib::Propagation::Proceed;
                     }
                     state = PenState::Down;
                     self.obj().grab_focus();
                 }
                 E::ButtonRelease => {
+                    if stylus && is_side(button) {
+                        // Releasing it must not end a stroke the tip is still drawing.
+                        self.side_button.set(false);
+                        self.log_button(event, button);
+                        return glib::Propagation::Stop;
+                    }
                     state = if stylus {
                         PenState::Proximity
                     } else {
@@ -936,12 +1104,37 @@ mod imp {
                     };
                 }
                 E::ProximityIn => state = PenState::Proximity,
-                E::ProximityOut => state = PenState::Up,
-                // Touch is for panning and zooming later, never ink.
+                E::ProximityOut => {
+                    self.side_button.set(false);
+                    state = PenState::Up;
+                }
+                // One finger draws only when asked to; otherwise the touch
+                // gestures pan and zoom. Later fingers never draw.
+                E::TouchBegin | E::TouchUpdate | E::TouchEnd | E::TouchCancel => {
+                    let primary = event
+                        .downcast_ref::<gdk::TouchEvent>()
+                        .is_some_and(|t| t.is_emulating_pointer());
+                    if !self.pointer_draw.get() || !primary {
+                        return glib::Propagation::Proceed;
+                    }
+                    state = match kind {
+                        E::TouchEnd | E::TouchCancel => PenState::Up,
+                        _ => PenState::Down,
+                    };
+                    if kind == E::TouchBegin {
+                        self.obj().grab_focus();
+                    }
+                }
                 _ => return glib::Propagation::Proceed,
             }
-            if !stylus && event.is_pointer_emulated() {
+            if mouse && event.is_pointer_emulated() {
                 return glib::Propagation::Proceed;
+            }
+            if stylus
+                && tool == PenTool::Pen
+                && (self.side_button.get() || event.modifier_state().intersects(side_mask))
+            {
+                tool = PenTool::Selector;
             }
 
             let Some(samples) = self.samples(event, now, stylus) else {
@@ -951,9 +1144,23 @@ mod imp {
             if let Some((sample, _)) = samples.last() {
                 self.last_pointer.set(Some((sample.x, sample.y)));
             }
-            if self.move_mode.get() && self.free.borrow().is_some() {
+            // The Image tool never draws: it moves images, or pans.
+            if self.move_mode.get() {
                 if let Some((sample, _)) = samples.last() {
-                    self.obj().drag_image(state, sample.x, sample.y);
+                    let panning = mouse && self.pan_last.get().is_some();
+                    if !panning && self.free.borrow().is_some() {
+                        self.obj().drag_image(state, sample.x, sample.y);
+                    }
+                    if mouse && self.drag.borrow().is_none() {
+                        self.mouse_pan(state, sample.x, sample.y);
+                    }
+                }
+                self.pen_state.set(state);
+                return glib::Propagation::Stop;
+            }
+            if mouse && !self.pointer_draw.get() {
+                if let Some((sample, _)) = samples.last() {
+                    self.mouse_pan(state, sample.x, sample.y);
                 }
                 self.pen_state.set(state);
                 return glib::Propagation::Stop;
@@ -975,6 +1182,30 @@ mod imp {
             self.obj().apply(update);
             self.obj().after_stroke();
             glib::Propagation::Stop
+        }
+
+        /// A mouse drag moves the page: pan by the distance since the last event.
+        fn mouse_pan(&self, state: PenState, x: f64, y: f64) {
+            if state == PenState::Down {
+                if let Some((lx, ly)) = self.pan_last.get() {
+                    self.obj().pan_by(x - lx, y - ly);
+                }
+                self.pan_last.set(Some((x, y)));
+            } else {
+                self.pan_last.set(None);
+            }
+        }
+
+        /// Log a stylus button event (`SNOTES_LOG_PEN=1`).
+        fn log_button(&self, event: &gdk::Event, button: Option<u32>) {
+            if self.log_pen.get() {
+                eprintln!(
+                    "pen type={:?} button={:?} modifiers={:?}",
+                    event.event_type(),
+                    button,
+                    event.modifier_state(),
+                );
+            }
         }
 
         /// Samples for one gdk event: the coalesced history first, then the
@@ -1035,7 +1266,7 @@ mod imp {
 
             if self.log_pen.get() {
                 eprintln!(
-                    "pen type={:?} gdk_time_ms={} x={:.1} y={:.1} pressure={:.3} stylus={} tool={:?} history={}",
+                    "pen type={:?} gdk_time_ms={} x={:.1} y={:.1} pressure={:.3} stylus={} tool={:?} button={:?} modifiers={:?} history={}",
                     event.event_type(),
                     event_time,
                     x,
@@ -1043,6 +1274,10 @@ mod imp {
                     pressure,
                     stylus,
                     event.device_tool().map(|t| t.tool_type()),
+                    event
+                        .downcast_ref::<gdk::ButtonEvent>()
+                        .map(|b| b.button()),
+                    event.modifier_state(),
                     history_len,
                 );
             }

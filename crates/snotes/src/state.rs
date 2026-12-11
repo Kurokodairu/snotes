@@ -21,6 +21,76 @@ pub struct UiState {
     pub notebook: Option<String>,
     pub section: Option<String>,
     pub sidebar_hidden: bool,
+    /// Light or dark, or whatever the system says.
+    pub appearance: Appearance,
+    /// Mouse and finger draw instead of moving the page (the pen always draws).
+    pub pointer_draw: bool,
+    /// Sections the user folded shut, as `<notebook id>/<section id>`.
+    pub closed_sections: Vec<String>,
+    /// The four saved pens in the header.
+    pub pen_presets: Vec<PenPreset>,
+    /// The colour last picked with the custom swatch (red, green, blue).
+    pub custom_colour: Option<[f32; 3]>,
+    /// Paper pattern for all pages (a view setting, not stored in pages).
+    pub paper: PaperPattern,
+}
+
+/// One saved pen.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PenPreset {
+    /// A highlighter rather than a pen.
+    pub highlighter: bool,
+    /// Red, green, blue; `None` is the scheme's default (white on dark paper,
+    /// black on white paper), so it follows the scheme.
+    pub colour: Option<[f32; 3]>,
+    pub width: f64,
+}
+
+pub const PRESET_SLOTS: usize = 4;
+
+/// The pens a fresh install has: fine, medium, bold, yellow highlighter.
+pub fn default_presets() -> [PenPreset; PRESET_SLOTS] {
+    let pen = |width| PenPreset {
+        highlighter: false,
+        colour: None,
+        width,
+    };
+    [
+        pen(1.5),
+        pen(2.5),
+        pen(4.0),
+        PenPreset {
+            highlighter: true,
+            colour: Some([1.0, 0.85, 0.0]),
+            width: 2.0,
+        },
+    ]
+}
+
+/// Exactly four presets: missing slots get their default, extras are dropped.
+pub fn fixed_presets(saved: &[PenPreset]) -> [PenPreset; PRESET_SLOTS] {
+    let mut presets = default_presets();
+    for (slot, saved) in presets.iter_mut().zip(saved) {
+        *slot = *saved;
+    }
+    presets
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaperPattern {
+    #[default]
+    Plain,
+    Squared,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 impl Default for UiState {
@@ -31,6 +101,12 @@ impl Default for UiState {
             notebook: None,
             section: None,
             sidebar_hidden: false,
+            appearance: Appearance::System,
+            pointer_draw: false,
+            closed_sections: Vec::new(),
+            pen_presets: default_presets().to_vec(),
+            custom_colour: None,
+            paper: PaperPattern::Plain,
         }
     }
 }
@@ -83,6 +159,21 @@ mod tests {
             notebook: Some("fys230".into()),
             section: Some("lectures".into()),
             sidebar_hidden: true,
+            appearance: Appearance::Dark,
+            pointer_draw: true,
+            closed_sections: vec!["fys230/exercises".into()],
+            pen_presets: vec![
+                PenPreset {
+                    highlighter: false,
+                    colour: Some([0.1, 0.3, 0.9]),
+                    width: 3.5,
+                },
+                default_presets()[1],
+                default_presets()[2],
+                default_presets()[3],
+            ],
+            custom_colour: Some([0.5, 0.25, 0.75]),
+            paper: PaperPattern::Squared,
             ..UiState::default()
         };
         save(&path, &state).unwrap();
@@ -101,6 +192,30 @@ mod tests {
         let state = load(&path);
         assert!(state.sidebar_hidden);
         assert_eq!(state.last_page, None);
+        assert_eq!(state.appearance, Appearance::System);
+        assert!(!state.pointer_draw);
+        assert!(state.closed_sections.is_empty());
+        assert_eq!(state.pen_presets, default_presets().to_vec());
+        assert_eq!(state.custom_colour, None);
+        assert_eq!(state.paper, PaperPattern::Plain);
+    }
+
+    #[test]
+    fn the_default_pens_follow_the_scheme_and_short_lists_are_filled_up() {
+        let defaults = default_presets();
+        assert!(defaults[..3]
+            .iter()
+            .all(|p| !p.highlighter && p.colour.is_none()));
+        assert!(defaults[3].highlighter && defaults[3].colour.is_some());
+        let one = [PenPreset {
+            highlighter: false,
+            colour: Some([0.0, 1.0, 0.0]),
+            width: 9.0,
+        }];
+        let fixed = fixed_presets(&one);
+        assert_eq!(fixed[0], one[0]);
+        assert_eq!(fixed[1..], defaults[1..]);
+        assert_eq!(fixed_presets(&[defaults[3]; 7])[0], defaults[3]);
     }
 
     #[test]

@@ -18,6 +18,9 @@ hayro = { git = "https://github.com/LaurenzV/hayro", rev = "56c62b2a25232d5407af
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 gtk4 = { version = "0.10", optional = true }
+# The window chrome: header bar, split view, toasts, dialogs, light and dark.
+# 0.8 is the release that pairs with gtk4 0.10.
+adw = { package = "libadwaita", version = "0.8", features = ["v1_6"], optional = true }
 slotmap = "1"
 sha2 = "0.10"
 # Already in the lockfile via other crates; used to embed row images in transcription requests.
@@ -29,4 +32,4 @@ tempfile = "3"
 [features]
 # The GTK window. rnote-engine's `ui` feature needs GTK >= 4.18, so this is
 # off by default and tests keep building on older dev machines.
-gui = ["dep:gtk4", "rnote-engine/ui"]
+gui = ["dep:gtk4", "dep:adw", "rnote-engine/ui"]

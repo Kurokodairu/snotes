@@ -1,7 +1,9 @@
-/* SnoteS look: light, flat, OneNote-like. Neutrals use currentColor so the
-   same rules work in the light and the dark system theme. */
+/* SnoteS on top of libadwaita. Only what Adwaita does not give: the tool
+   pill, colour dots, notebook colours, navigator rows, the title strip and
+   the zoom pill. Colours come from Adwaita's named colours (which a desktop
+   theme may redefine), so the same rules serve the light and the dark scheme
+   and the accent is the system's. */
 
-@define-color snotes_accent #7b3fb5;
 @define-color nb0 #7b3fb5;
 @define-color nb1 #d4552a;
 @define-color nb2 #2a7fd4;
@@ -9,95 +11,163 @@
 @define-color nb4 #c8452f;
 @define-color nb5 #b08a14;
 @define-color nb6 #1a8f9a;
-@define-color nb7 #8a5a3c;
+@define-color nb7 #8a6a5c;
 
-/* ---- bars ---------------------------------------------------------- */
+/* ---- header: tools ---------------------------------------------------- */
 
-.snotes-topbar, .snotes-tools { padding: 4px 8px; }
-.snotes-topbar { border-bottom: 1px solid alpha(currentColor, 0.10); }
 .snotes-tools {
-  background: alpha(currentColor, 0.035);
-  border-bottom: 1px solid alpha(currentColor, 0.12);
+  padding: 3px;
+  border-radius: 13px;
+  background: alpha(currentColor, 0.06);
+}
+popover .snotes-tools { background: none; padding: 0; }
+
+/* 44 px is big enough to hit with a pen or a finger. */
+.snotes-tools button.tool,
+.snotes-tools menubutton.tool > button {
+  min-width: 44px; min-height: 40px; padding: 0;
+  border-radius: 10px; border: none;
+  background: none; box-shadow: none;
+}
+.snotes-tools button.tool:hover,
+.snotes-tools menubutton.tool > button:hover { background: alpha(currentColor, 0.09); }
+.snotes-tools button.tool.active,
+.snotes-tools button.tool.active:hover,
+.snotes-tools menubutton.tool.active > button,
+.snotes-tools menubutton.tool.active > button:hover {
+  background: @accent_bg_color;
+  color: @accent_fg_color;
 }
 
-/* 40 px is big enough to hit with a pen or a finger. */
-.snotes-topbar button, .snotes-tools button,
-.snotes-topbar menubutton > button, .snotes-tools menubutton > button {
-  min-width: 38px; min-height: 40px; padding: 0 6px;
-  border-radius: 8px;
+/* ---- header: colour dots ---------------------------------------------- */
+
+.snotes-swatches { padding: 0 4px; }
+button.swatch, button.swatch:hover {
+  min-width: 24px; min-height: 24px; padding: 0; margin: 0 3px;
+  border-radius: 999px; border: none; background-image: none;
+  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.28);
 }
-.snotes-tools button.tool, .snotes-topbar button, .snotes-tools menubutton > button {
-  background: transparent; background-image: none; box-shadow: none;
-  border-radius: 8px; border: none;
+button.swatch:hover { box-shadow: inset 0 0 0 1px alpha(currentColor, 0.28), 0 0 0 3px alpha(currentColor, 0.12); }
+button.swatch.selected, button.swatch.selected:hover {
+  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.28),
+              0 0 0 2px @headerbar_bg_color,
+              0 0 0 4px @accent_bg_color;
 }
-.snotes-tools button.tool { padding: 0 7px; font-weight: 500; }
-.snotes-tools button.tool:hover, .snotes-topbar button:hover {
-  background: alpha(currentColor, 0.08);
+popover button.swatch.selected {
+  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.28),
+              0 0 0 2px @popover_bg_color,
+              0 0 0 4px @accent_bg_color;
 }
-.snotes-tools button.tool.active, .snotes-tools button.tool.active:hover {
-  background: alpha(@snotes_accent, 0.14);
-  color: @snotes_accent;
-  box-shadow: inset 0 -3px @snotes_accent;
-  border-radius: 8px 8px 0 0;
+.swatch-white { background-color: #ffffff; }
+.swatch-black { background-color: #000000; }
+.swatch-blue { background-color: #1a4de6; }
+.swatch-red { background-color: #d91a1a; }
+.swatch-green { background-color: #1a9933; }
+.swatch-orange { background-color: #f28000; }
+button.swatch.swatch-custom { background: none; }
+
+/* ---- header: pen presets ------------------------------------------------ */
+
+.snotes-presets {
+  padding: 3px;
+  border-radius: 13px;
+  background: alpha(currentColor, 0.06);
 }
-.snotes-tools separator, .snotes-topbar separator { margin: 8px 6px; }
-
-/* Colour dots. */
-.snotes-tools button.swatch, .snotes-tools button.swatch:hover {
-  min-width: 26px; min-height: 26px; padding: 0; margin: 6px 1px;
-  border-radius: 999px; border: 3px solid transparent;
-  box-shadow: none;
+popover .snotes-presets { background: none; padding: 0; }
+.snotes-presets button.preset {
+  min-width: 40px; min-height: 38px; padding: 0;
+  border-radius: 10px; border: none;
+  background: none; box-shadow: none;
 }
-.snotes-tools button.swatch:checked { border-color: alpha(currentColor, 0.65); box-shadow: none; }
-.snotes-tools button.swatch.swatch-black { background: #1a1a1a; background-image: none; }
-.snotes-tools button.swatch.swatch-blue { background: #1a4de6; background-image: none; }
-.snotes-tools button.swatch.swatch-red { background: #d91a1a; background-image: none; }
-.snotes-tools button.swatch.swatch-green { background: #1a9933; background-image: none; }
-.snotes-tools button.swatch.swatch-orange { background: #f28000; background-image: none; }
-
-/* ---- sidebar ------------------------------------------------------- */
-
-.snotes-sidebar { background: alpha(currentColor, 0.04); }
-.snotes-sidebar list, .snotes-sidebar row { background: transparent; }
-.snotes-sidebar row { min-height: 44px; border-radius: 0; }
-.snotes-sidebar row:hover { background: alpha(currentColor, 0.05); }
-.snotes-sidebar button { min-height: 36px; min-width: 28px; padding: 0 4px; border-radius: 8px; }
-.snotes-sidebar button, .snotes-sidebar menubutton > button { background: transparent; background-image: none; box-shadow: none; }
-.snotes-sidebar button:hover { background: alpha(currentColor, 0.08); }
-
-/* One selection style for sections and pages. */
-.snotes-sidebar row:selected, .snotes-sidebar .selected-row {
-  background: alpha(@snotes_accent, 0.16);
-  color: inherit;
-  box-shadow: inset 3px 0 @snotes_accent;
-}
-.snotes-sidebar row:selected label { color: inherit; }
-
-.snotes-sidebar .nav-notebook label.title { font-weight: 700; }
-.snotes-sidebar .nav-notebook { border-left: 5px solid @snotes_accent; padding-left: 2px; }
-.snotes-sidebar .nav-section { border-left: 5px solid alpha(@snotes_accent, 0.45); padding-left: 14px; }
-.snotes-sidebar .nb-c0 { border-left-color: @nb0; }
-.snotes-sidebar .nb-c1 { border-left-color: @nb1; }
-.snotes-sidebar .nb-c2 { border-left-color: @nb2; }
-.snotes-sidebar .nb-c3 { border-left-color: @nb3; }
-.snotes-sidebar .nb-c4 { border-left-color: @nb4; }
-.snotes-sidebar .nb-c5 { border-left-color: @nb5; }
-.snotes-sidebar .nb-c6 { border-left-color: @nb6; }
-.snotes-sidebar .nb-c7 { border-left-color: @nb7; }
-
-/* Row actions stay visible (touch has no hover) but quiet. */
-.snotes-sidebar .row-action { opacity: 0.55; }
-.snotes-sidebar row:hover .row-action,
-.snotes-sidebar row:selected .row-action,
-.snotes-sidebar .selected-row .row-action { opacity: 1; }
-
-.snotes-sidebar .toast {
-  background: @snotes_accent; color: white; padding: 6px 10px;
+.snotes-presets button.preset:hover { background: alpha(currentColor, 0.09); }
+.snotes-presets button.preset.selected,
+.snotes-presets button.preset.selected:hover {
+  background: alpha(@accent_bg_color, 0.30);
+  box-shadow: inset 0 0 0 2px @accent_bg_color;
 }
 
-/* ---- canvas surround ------------------------------------------------- */
+/* ---- navigator ------------------------------------------------------- */
 
-.snotes-canvas { background: alpha(currentColor, 0.06); }
+.snotes-sidebar-top { padding: 8px 10px 6px 10px; }
+.snotes-sidebar-foot { padding: 4px 8px 6px 8px; }
 
-/* Page rows: breathing room. */
-.snotes-sidebar row { padding: 4px 6px 4px 12px; }
+.nb-switcher > button { padding: 7px 8px; border-radius: 10px; min-height: 30px; }
+.nb-dot { min-width: 12px; min-height: 12px; border-radius: 4px; }
+.nb-c0 { background-color: @nb0; }
+.nb-c1 { background-color: @nb1; }
+.nb-c2 { background-color: @nb2; }
+.nb-c3 { background-color: @nb3; }
+.nb-c4 { background-color: @nb4; }
+.nb-c5 { background-color: @nb5; }
+.nb-c6 { background-color: @nb6; }
+.nb-c7 { background-color: @nb7; }
+
+popover.menu button.menu-item {
+  padding: 8px 10px; min-height: 24px; border-radius: 8px; font-weight: normal;
+}
+
+list.snotes-nav { background: none; padding: 0 6px 8px 6px; }
+.snotes-nav row {
+  min-height: 40px; margin: 1px 0; padding: 2px 4px 2px 8px;
+  border-radius: 10px; background: none; outline-offset: -2px;
+}
+.snotes-nav row.activatable:hover { background: alpha(currentColor, 0.07); }
+.snotes-nav row.section-row { margin-top: 8px; }
+.snotes-nav row.section-row .section-name { font-weight: 700; }
+.snotes-nav row.page-row { min-height: 46px; padding-left: 30px; }
+.snotes-nav row.page-row:selected,
+.snotes-nav row.page-row:selected:hover {
+  background: alpha(@accent_bg_color, 0.22); color: inherit;
+}
+.snotes-nav row.new-page-row { min-height: 34px; padding-left: 22px; }
+.snotes-nav row.new-section-row { margin-top: 10px; padding-left: 0; }
+.snotes-nav row.note-row { padding-left: 10px; }
+
+button.quiet, menubutton.quiet > button { font-weight: normal; opacity: 0.6; padding: 4px 8px; }
+button.quiet:hover, menubutton.quiet > button:hover,
+menubutton.quiet > button:checked { opacity: 1; }
+
+/* Row menus are quiet until the row is pointed at or selected; a right-click
+   or a long press on the row opens them too. */
+menubutton.row-action > button {
+  min-width: 30px; min-height: 30px; padding: 0; opacity: 0;
+}
+row:hover menubutton.row-action > button,
+row:selected menubutton.row-action > button,
+menubutton.row-action > button:checked { opacity: 0.8; }
+
+/* Notebook colour choices in the colour dialog. */
+button.nb-swatch {
+  min-width: 34px; min-height: 34px; padding: 0;
+  border-radius: 999px; border: none; background-image: none; box-shadow: none;
+}
+button.nb-swatch.selected {
+  box-shadow: 0 0 0 2px @dialog_bg_color, 0 0 0 4px currentColor;
+}
+
+/* ---- page: status chip and zoom ---------------------------------------- */
+
+.snotes-status {
+  margin: 14px; padding: 2px 10px; border-radius: 999px;
+  background: @popover_bg_color;
+  color: @popover_fg_color;
+  font-size: 0.85em;
+  box-shadow: 0 1px 5px alpha(black, 0.22), 0 0 0 1px alpha(currentColor, 0.10);
+}
+
+.snotes-zoom {
+  margin: 14px; padding: 3px; border-radius: 999px;
+  background: @popover_bg_color;
+  color: @popover_fg_color;
+  box-shadow: 0 1px 5px alpha(black, 0.22), 0 0 0 1px alpha(currentColor, 0.10);
+}
+.snotes-zoom button { min-width: 34px; min-height: 34px; }
+
+/* The bar over an ink selection; its position is set from code. */
+.snotes-selbar {
+  padding: 3px; border-radius: 999px;
+  background: @popover_bg_color;
+  color: @popover_fg_color;
+  box-shadow: 0 1px 5px alpha(black, 0.22), 0 0 0 1px alpha(currentColor, 0.10);
+}
+.snotes-selbar button { min-width: 40px; min-height: 40px; }

@@ -229,6 +229,7 @@ impl Canvas {
         &self,
         strokes: Vec<InkStroke>,
         dest: PathBuf,
+        paper: crate::export::Paper,
     ) -> Option<ExportJob> {
         let free = self.imp().free.borrow();
         let free = free.as_ref()?;
@@ -249,7 +250,7 @@ impl Canvas {
                     Ok(FreeImage { object, png })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            export_free_pdf(&images, &strokes, &dest)
+            export_free_pdf(&images, &strokes, &dest, paper)
         }))
     }
 }
@@ -261,15 +262,15 @@ impl imp::Canvas {
         let rect = |x: f64, y: f64, w: f64, h: f64| {
             graphene::Rect::new(x as f32, y as f32, w as f32, h as f32)
         };
-        snapshot.append_color(
-            &gdk::RGBA::new(0.90, 0.90, 0.92, 1.0),
-            &rect(0.0, 0.0, w, h),
-        );
-        snapshot.append_color(&gdk::RGBA::WHITE, &rect(-ox, -oy, w + ox, h + oy));
+        let look = super::PaperLook::new(self.dark.get());
+        snapshot.append_color(&look.surround, &rect(0.0, 0.0, w, h));
+        snapshot.append_color(&look.paper, &rect(-ox, -oy, w + ox, h + oy));
+        self.draw_squares(snapshot, &look, (w, h), (ox, oy, zoom), h + oy);
 
         let free = self.free.borrow();
         let Some(free) = free.as_ref() else { return };
-        if free.objects().is_empty() {
+        // The hint goes with the first image or the first stroke.
+        if free.objects().is_empty() && !self.engine.borrow().has_ink() {
             let hint = self
                 .obj()
                 .create_pango_layout(Some("Paste an image (Ctrl+V), then write next to it."));
@@ -278,13 +279,13 @@ impl imp::Canvas {
                 (-ox + 40.0) as f32,
                 (-oy + 40.0) as f32,
             ));
-            snapshot.append_layout(&hint, &gdk::RGBA::new(0.4, 0.4, 0.45, 1.0));
+            snapshot.append_layout(&hint, &look.hint);
             snapshot.restore();
         }
         snapshot.save();
         snapshot.translate(&graphene::Point::new(-ox as f32, -oy as f32));
         snapshot.scale(zoom as f32, zoom as f32);
-        let edge = gdk::RGBA::new(0.45, 0.45, 0.55, 0.7);
+        let edge = look.edge;
         for o in free.objects() {
             let bounds = rect(o.x, o.y, o.w, o.h);
             snapshot.append_texture(&self.texture_for(free, o), &bounds);

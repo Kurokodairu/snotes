@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=SnoteS
+GenericName=Handwriting Notes
+Comment=Handwritten notebooks with lecture PDF annotation
+Exec=snotes %f
+Icon=dev.snotes.SnoteS
+Terminal=false
+Categories=Office;Education;GTK;
+Keywords=notes;handwriting;ink;pen;pdf;lecture;notebook;
+MimeType=application/pdf;
+StartupNotify=true

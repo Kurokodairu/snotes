@@ -9,7 +9,7 @@
 
 use crate::store::{
     clean_name, is_valid_id, ItemKind, LibraryFile, NotebookFile, PageBody, PageDir, SectionFile,
-    TrashNote, SCHEMA,
+    TrashNote, NOTEBOOK_COLOURS, SCHEMA,
 };
 use std::fmt::Display;
 use std::fs;
@@ -65,6 +65,9 @@ pub struct Notebook {
     pub id: String,
     pub name: String,
     pub path: PathBuf,
+    /// Index into the notebook palette: the user's choice, else one derived
+    /// from the folder id.
+    pub colour: u8,
     pub sections: Vec<Section>,
     pub damaged: bool,
 }
@@ -222,6 +225,29 @@ fn date_prefix(id: &str) -> Option<&str> {
         })
         && (b.len() == 10 || b[10] == b'-');
     shape.then(|| &id[..10])
+}
+
+/// `2026-10-14` as "14 Oct", with the year unless it is `this_year`. Anything
+/// that is not such a date comes back unchanged.
+pub fn short_date(date: &str, this_year: i32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = date.splitn(3, '-').map(str::parse::<u32>);
+    let (Some(Ok(year)), Some(Ok(month)), Some(Ok(day))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return date.to_string();
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return date.to_string();
+    }
+    let name = MONTHS[month as usize - 1];
+    if i64::from(year) == i64::from(this_year) {
+        format!("{day} {name}")
+    } else {
+        format!("{day} {name} {year}")
+    }
 }
 
 /// The folder id of a page without its date, as a stand-in title.
@@ -444,6 +470,19 @@ impl Library {
         let path = notebook.join(NOTEBOOK_JSON);
         let mut file = NotebookFile::load(&path).map_err(err)?;
         file.name = clean_name(name).map_err(err)?;
+        file.save(&path).map_err(err)
+    }
+
+    /// Choose a notebook's colour (an index into the palette), or `None` to
+    /// go back to the automatic one.
+    pub fn set_notebook_colour(&self, notebook: &Path, colour: Option<u8>) -> Result<(), String> {
+        self.check_notebook(notebook)?;
+        if colour.is_some_and(|c| c >= NOTEBOOK_COLOURS) {
+            return Err(format!("there is no colour {}", colour.unwrap_or(0)));
+        }
+        let path = notebook.join(NOTEBOOK_JSON);
+        let mut file = NotebookFile::load(&path).map_err(err)?;
+        file.colour = colour;
         file.save(&path).map_err(err)
     }
 
@@ -727,11 +766,23 @@ fn remove_from_list(file: &Path, id: &str) {
     }
 }
 
+/// The palette colour a notebook gets when the user has not chosen one: the
+/// same for the same folder id.
+pub fn auto_colour(id: &str) -> u8 {
+    let hash = id
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    (hash % u32::from(NOTEBOOK_COLOURS)) as u8
+}
+
 fn scan_notebook(id: String, path: PathBuf) -> Notebook {
-    let (name, order, damaged) = match NotebookFile::load(&path.join(NOTEBOOK_JSON)) {
-        Ok(f) => (f.name, f.sections, false),
-        Err(_) => (id.clone(), Vec::new(), true),
+    let (name, order, chosen, damaged) = match NotebookFile::load(&path.join(NOTEBOOK_JSON)) {
+        Ok(f) => (f.name, f.sections, f.colour, false),
+        Err(_) => (id.clone(), Vec::new(), None, true),
     };
+    let colour = chosen
+        .filter(|c| *c < NOTEBOOK_COLOURS)
+        .unwrap_or_else(|| auto_colour(&id));
     let found: Vec<_> = list_dirs(&path)
         .into_iter()
         .filter(|(_, p)| p.join(SECTION_JSON).is_file())
@@ -744,6 +795,7 @@ fn scan_notebook(id: String, path: PathBuf) -> Notebook {
         id,
         name,
         path,
+        colour,
         damaged,
     }
 }
@@ -1192,6 +1244,54 @@ mod tests {
             nb.is_dir() && lectures.is_dir() && p.is_dir(),
             "folders did not move"
         );
+    }
+
+    #[test]
+    fn a_notebook_colour_is_automatic_until_one_is_chosen() {
+        let l = lib();
+        let (nb, _, _) = sample(&l);
+        let id = l.lib.scan().notebooks[0].id.clone();
+        assert_eq!(l.lib.scan().notebooks[0].colour, auto_colour(&id));
+
+        let other = (auto_colour(&id) + 1) % NOTEBOOK_COLOURS;
+        l.lib.set_notebook_colour(&nb, Some(other)).unwrap();
+        let snap = l.lib.scan();
+        assert_eq!(snap.notebooks[0].colour, other);
+        assert!(
+            !snap.notebooks[0].sections.is_empty(),
+            "the order list survives"
+        );
+
+        l.lib.set_notebook_colour(&nb, None).unwrap();
+        assert_eq!(l.lib.scan().notebooks[0].colour, auto_colour(&id));
+        assert!(l
+            .lib
+            .set_notebook_colour(&nb, Some(NOTEBOOK_COLOURS))
+            .is_err());
+    }
+
+    #[test]
+    fn a_stored_colour_outside_the_palette_counts_as_automatic() {
+        let l = lib();
+        let (nb, _, _) = sample(&l);
+        let file = nb.join(NOTEBOOK_JSON);
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replacen('{', "{ \"colour\": 200,", 1)).unwrap();
+        let snap = l.lib.scan();
+        assert!(!snap.notebooks[0].damaged);
+        assert_eq!(snap.notebooks[0].colour, auto_colour(&snap.notebooks[0].id));
+    }
+
+    #[test]
+    fn short_dates_drop_the_year_when_it_is_this_year() {
+        assert_eq!(short_date("2026-10-14", 2026), "14 Oct");
+        assert_eq!(short_date("2025-01-03", 2026), "3 Jan 2025");
+        assert_eq!(
+            short_date("2026-13-40", 2026),
+            "2026-13-40",
+            "not a date: as is"
+        );
+        assert_eq!(short_date("soon", 2026), "soon");
     }
 
     #[test]

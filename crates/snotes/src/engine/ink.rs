@@ -8,12 +8,12 @@
 use super::{InkEngine, Update};
 use nalgebra as na;
 use rnote_compose::penpath::Element;
-use rnote_compose::shapes::Shape;
+use rnote_compose::shapes::{Line, Shape};
 use rnote_compose::style::smooth::SmoothOptions;
 use rnote_compose::{Color, PenPath, Style};
 use rnote_engine::store::chrono_comp::StrokeLayer;
 use rnote_engine::store::StrokeKey;
-use rnote_engine::strokes::{BrushStroke, Stroke};
+use rnote_engine::strokes::{BrushStroke, ShapeStroke, Stroke};
 use rnote_engine::Drawable;
 use serde_json::json;
 use slotmap::{SecondaryMap, SlotMap};
@@ -37,7 +37,7 @@ pub const MARKER_STEP: f64 = 20.0;
 /// anchors above never move).
 const ANCHOR_LEN: f64 = 80.0;
 
-fn is_anchor(stroke: &Stroke) -> bool {
+pub(super) fn is_anchor(stroke: &Stroke) -> bool {
     matches!(stroke, Stroke::BrushStroke(b) if b.path.start.pos.x <= ANCHOR_X / 2.0)
 }
 
@@ -69,10 +69,22 @@ fn smooth_parts(style: &Style) -> Option<([f32; 4], f64)> {
 }
 
 /// Outline of a shape as points, for the shapes the toolbar can draw.
-fn shape_points(shape: &Shape) -> Option<Vec<[f64; 3]>> {
+fn shape_points(shape: &Shape, width: f64) -> Option<Vec<[f64; 3]>> {
     let p = |v: na::Point2<f64>| [v.x, v.y, 0.5];
     match shape {
         Shape::Line(l) => Some(vec![[l.start.x, l.start.y, 0.5], [l.end.x, l.end.y, 0.5]]),
+        // One polyline: stem, then both barbs of the head, with the barb
+        // geometry rnote uses for the live arrow (length depends on width).
+        Shape::Arrow(a) => {
+            let v = |v: na::Vector2<f64>| [v.x, v.y, 0.5];
+            Some(vec![
+                v(a.start),
+                v(a.tip),
+                v(a.compute_lline(Some(width))),
+                v(a.tip),
+                v(a.compute_rline(Some(width))),
+            ])
+        }
         Shape::Rectangle(r) => {
             let h = r.cuboid.half_extents;
             let corner = |sx: f64, sy: f64| p(r.transform.affine * na::point![sx * h.x, sy * h.y]);
@@ -134,7 +146,64 @@ pub fn draw_strokes(cr: &cairo::Context, strokes: &[InkStroke]) -> Result<(), St
     Ok(())
 }
 
+/// Width of one grid cell, in document units.
+const GRID_CELL: f64 = 25.0;
+
 impl InkEngine {
+    /// A grid drag just ended: swap the rectangle the shaper committed for the
+    /// grid's lines, as one history step. The rectangle's step is undone first,
+    /// so recording the lines drops it from the redo list and nothing of it is
+    /// left behind. The engine inserts the lines selected and switches to its
+    /// selector, so the toolbar's tool is restored afterwards (which also
+    /// deselects them, see below).
+    pub(super) fn replace_rectangle_by_grid(&mut self, a: (f64, f64), b: (f64, f64)) -> Update {
+        let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
+        let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
+        let cells = |len: f64| ((len / GRID_CELL).round() as usize).max(1);
+        let (cols, rows) = (cells(x1 - x0), cells(y1 - y0));
+        let style = Style::Smooth(
+            self.config
+                .read()
+                .pens_config
+                .shaper_config
+                .smooth_options
+                .clone(),
+        );
+        let line = |from: [f64; 2], to: [f64; 2]| {
+            (
+                Stroke::ShapeStroke(ShapeStroke::new(
+                    Shape::Line(Line {
+                        start: na::vector![from[0], from[1]],
+                        end: na::vector![to[0], to[1]],
+                    }),
+                    style.clone(),
+                )),
+                None,
+            )
+        };
+        let mut lines = Vec::with_capacity(cols + rows + 2);
+        for i in 0..=cols {
+            let x = x0 + (x1 - x0) * i as f64 / cols as f64;
+            lines.push(line([x, y0], [x, y1]));
+        }
+        for j in 0..=rows {
+            let y = y0 + (y1 - y0) * j as f64 / rows as f64;
+            lines.push(line([x0, y], [x1, y]));
+        }
+        let now = std::time::Instant::now();
+        let mut update: Update = self.inner.undo(now).into();
+        update.merge(self.inner.import_generated_content(lines, false).into());
+        update.merge(self.set_tool(self.tool));
+        // Leaving the selector cancels its selection, and that records a
+        // second step with the same lines. Fold it into the first: step back,
+        // then let the latest entry take the current state, which drops the
+        // duplicate from the redo list.
+        update.merge(self.inner.undo(now).into());
+        update.merge(self.inner.update_latest_history_entry(now).into());
+        update.modified = true;
+        update
+    }
+
     /// All strokes in drawing order, plus how many could not be converted
     /// (text, images, shapes other than line, rectangle and ellipse).
     pub fn export_strokes(&self) -> (Vec<InkStroke>, usize) {
@@ -162,8 +231,9 @@ impl InkEngine {
                         .collect();
                     (colour, width, points)
                 }),
-                Stroke::ShapeStroke(s) => smooth_parts(&s.style)
-                    .and_then(|(colour, width)| Some((colour, width, shape_points(&s.shape)?))),
+                Stroke::ShapeStroke(s) => smooth_parts(&s.style).and_then(|(colour, width)| {
+                    Some((colour, width, shape_points(&s.shape, width)?))
+                }),
                 _ => None,
             };
             match converted {
@@ -181,6 +251,26 @@ impl InkEngine {
             }
         }
         (out, skipped)
+    }
+
+    /// Whether anything but the invisible anchors is on the page, or a stroke
+    /// is being drawn. The answer is cached until a stroke ends or the history
+    /// moves, so asking on every frame costs nothing.
+    pub fn has_ink(&self) -> bool {
+        if self.stroking {
+            return true;
+        }
+        if let Some(known) = self.has_ink_cache.get() {
+            return known;
+        }
+        let found = self
+            .inner
+            .take_snapshot()
+            .stroke_components
+            .values()
+            .any(|s| !is_anchor(s));
+        self.has_ink_cache.set(Some(found));
+        found
     }
 
     /// Page y of every row boundary, read from the anchors, top to bottom.
@@ -224,6 +314,7 @@ impl InkEngine {
                 .expect("chrono component json matches rnote's format");
             chrono.insert(key, Arc::new(component));
         }
+        self.has_ink_cache.set(None);
         snap.chrono_counter = u32::try_from(comps.len()).unwrap_or(u32::MAX);
         snap.stroke_components = Arc::new(comps);
         snap.chrono_components = Arc::new(chrono);
@@ -290,6 +381,31 @@ mod tests {
         assert_eq!(s.width, 4.0);
         assert!(s.points.len() >= 2);
         assert!(s.points.iter().all(|p| (0.0..=1.0).contains(&p[2])));
+    }
+
+    #[test]
+    fn highlighter_strokes_are_translucent_and_stay_so_through_the_store() {
+        let mut e = active();
+        e.set_pen_style(Rgba(1.0, 0.9, 0.0, 1.0), 4.0);
+        e.set_tool(Tool::Highlighter);
+        let t = Instant::now();
+        let at = |x: f64| PenSample {
+            x,
+            y: 100.0,
+            pressure: 0.5,
+        };
+        e.pen_proximity(at(100.0), PenTool::Pen, t);
+        for i in 0..=10 {
+            e.pen_down(at(100.0 + f64::from(i) * 20.0), PenTool::Pen, t);
+        }
+        e.pen_proximity(at(300.0), PenTool::Pen, t);
+        let (strokes, _) = e.export_strokes();
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].tool, InkTool::Highlighter);
+        assert!(strokes[0].colour[3] < 1.0, "alpha {}", strokes[0].colour[3]);
+        let back = page(&strokes);
+        assert_eq!(back[0].tool, InkTool::Highlighter);
+        assert!((back[0].colour[3] - strokes[0].colour[3]).abs() < 1e-3);
     }
 
     #[test]
@@ -458,6 +574,114 @@ mod tests {
         let (strokes, skipped) = e.export_strokes();
         assert_eq!((strokes.len(), skipped), (1, 0));
         assert_eq!(strokes[0].points.len(), 2);
+    }
+
+    /// Draws every new kind through the engine with one drag. The grid's box
+    /// is 120 x 90 units: 5 columns and 4 rows of cells.
+    fn draw_kind(kind: ShapeKind) -> InkEngine {
+        let mut e = active();
+        e.set_tool(Tool::Shaper(kind));
+        if kind == ShapeKind::Grid {
+            draw(&mut e, (100.0, 100.0), (220.0, 190.0));
+        } else {
+            draw(&mut e, (100.0, 100.0), (300.0, 220.0));
+        }
+        e
+    }
+
+    #[test]
+    fn graph_shapes_export_and_reload() {
+        let cases = [
+            (ShapeKind::Arrow, 1, 5),
+            (ShapeKind::Axes, 4, 2),
+            (ShapeKind::QuadrantAxes, 2, 2),
+            (ShapeKind::Axes3D, 6, 2),
+            (ShapeKind::Grid, 0, 2),
+        ];
+        for (kind, count, min_points) in cases {
+            let e = draw_kind(kind);
+            let (strokes, skipped) = e.export_strokes();
+            assert_eq!(skipped, 0, "{kind:?}");
+            if count > 0 {
+                assert_eq!(strokes.len(), count, "{kind:?}");
+            } else {
+                // 5 columns and 4 rows: 6 vertical and 5 horizontal lines
+                assert_eq!(strokes.len(), 5 + 4 + 2, "{kind:?}");
+            }
+            for s in &strokes {
+                assert!(s.points.len() >= min_points, "{kind:?}");
+                for p in &s.points {
+                    // Axes mirror around the corner, so allow the box again
+                    // on each side; arrowheads add at most ~25 units.
+                    assert!(
+                        p[0] > -300.0 && p[0] < 330.0 && p[1] > -300.0 && p[1] < 260.0,
+                        "{kind:?} {p:?}"
+                    );
+                }
+            }
+            if kind == ShapeKind::Arrow {
+                let a = &strokes[0].points;
+                assert_eq!(a[1], a[3]);
+                // The engine's page origin sits 96 units up and left of the view.
+                assert_eq!((a[0][0], a[0][1]), (4.0, 4.0));
+                assert_eq!((a[1][0], a[1][1]), (204.0, 124.0));
+            }
+            if kind == ShapeKind::Grid {
+                for s in &strokes {
+                    for p in &s.points {
+                        // The engine's page origin sits 96 units up and left of
+                        // the view: the dragged box is (4, 4) to (124, 94).
+                        let inside =
+                            |v: f64, lo: f64, hi: f64| (lo - 1e-6..=hi + 1e-6).contains(&v);
+                        assert!(inside(p[0], 4.0, 124.0) && inside(p[1], 4.0, 94.0), "{p:?}");
+                    }
+                }
+            }
+            let mut fresh = active();
+            fresh.import_strokes(&strokes, &[]);
+            assert_eq!(fresh.export_strokes().0.len(), strokes.len(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_grid_is_one_undo_step_and_leaves_no_rectangle() {
+        let mut e = active();
+        let size = e.document_size();
+        e.set_tool(Tool::Shaper(ShapeKind::Grid));
+        draw(&mut e, (100.0, 100.0), (220.0, 190.0));
+        assert_eq!(e.undo_depth(), 1);
+        assert_eq!(e.tool(), Tool::Shaper(ShapeKind::Grid));
+        // Back to the toolbar's tool: the lines are not left selected.
+        assert_eq!(
+            e.inner.current_pen_style_w_override(),
+            rnote_engine::pens::PenStyle::Shaper
+        );
+        assert_eq!(e.document_size(), size);
+        e.undo(Instant::now());
+        assert_eq!(e.export_strokes().0.len(), 0);
+        e.redo(Instant::now());
+        assert_eq!(e.export_strokes().0.len(), 11);
+    }
+
+    #[test]
+    fn has_ink_ignores_anchors_and_follows_strokes_and_undo() {
+        let mut e = active();
+        e.import_strokes(&[], &[0.0, 300.0]);
+        assert!(!e.has_ink());
+        draw(&mut e, (100.0, 100.0), (200.0, 100.0));
+        assert!(e.has_ink());
+        e.undo(Instant::now());
+        assert!(!e.has_ink());
+        e.redo(Instant::now());
+        assert!(e.has_ink());
+    }
+
+    #[test]
+    fn a_grid_box_has_at_least_one_cell() {
+        let mut e = active();
+        e.set_tool(Tool::Shaper(ShapeKind::Grid));
+        draw(&mut e, (100.0, 100.0), (110.0, 108.0));
+        assert_eq!(e.export_strokes().0.len(), 4);
     }
 
     #[test]
