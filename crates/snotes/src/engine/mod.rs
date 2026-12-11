@@ -3,6 +3,7 @@
 
 pub mod ink;
 pub mod pdf;
+pub mod pdf_text;
 mod selection;
 #[cfg(feature = "gui")]
 pub use selection::{SELECTION_FRAME_PAD, STROKE_CONTENT_MIME};
