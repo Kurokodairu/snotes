@@ -140,6 +140,33 @@ impl PageDir {
         ink.validate()?;
         fsio::write_json_atomic(&self.free_ink(), ink)
     }
+
+    /// `transcript.md`: the derived handwriting transcript of the page.
+    pub fn transcript_path(&self) -> PathBuf {
+        self.root.join("transcript.md")
+    }
+
+    /// The transcript, or `None` if the page has none yet.
+    pub fn load_transcript(&self) -> Result<Option<String>, StoreError> {
+        match std::fs::read_to_string(self.transcript_path()) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Write the transcript atomically (temp file, fsync, rename). A run
+    /// can outlive its page (moved, renamed or sent to the trash meanwhile):
+    /// then nothing is written, so the old folder is not brought back.
+    pub fn save_transcript(&self, text: &str) -> Result<(), StoreError> {
+        if !self.page_json().is_file() {
+            return Err(StoreError::Invalid(format!(
+                "{} is no longer a page",
+                self.root.display()
+            )));
+        }
+        fsio::write_bytes_atomic(&self.transcript_path(), text.as_bytes())
+    }
 }
 
 /// Finite and not negative. Written as a helper so NaN is rejected on purpose.
@@ -240,6 +267,20 @@ mod tests {
             schema: SCHEMA,
             strokes,
         }
+    }
+
+    #[test]
+    fn a_transcript_is_not_written_into_a_page_that_has_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("moved-away");
+        let err = PageDir::new(&gone).save_transcript("text").unwrap_err();
+        assert!(matches!(err, StoreError::Invalid(_)));
+        assert!(!gone.exists());
+
+        let dir = PageDir::new(tmp.path().join("page"));
+        write(&dir, "page.json", DECK_V1);
+        dir.save_transcript("text").unwrap();
+        assert_eq!(dir.load_transcript().unwrap().as_deref(), Some("text"));
     }
 
     #[test]

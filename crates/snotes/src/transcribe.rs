@@ -12,6 +12,11 @@ const PROMPT: &str = "Transcribe the handwriting in this image exactly. \
 Write maths as LaTeX between $ signs. Keep the original language (often Norwegian). \
 Reply with the transcription only; write [illegible] for words you cannot read.";
 
+/// Whether an API key is in the environment (its value is never shown).
+pub fn key_is_set() -> bool {
+    std::env::var(KEY_VAR).is_ok_and(|k| !k.trim().is_empty())
+}
+
 #[derive(Debug, PartialEq)]
 pub enum TranscribeError {
     /// No API key in the environment.

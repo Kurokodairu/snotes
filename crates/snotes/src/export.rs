@@ -258,6 +258,34 @@ pub fn export_free_pdf(
     })
 }
 
+/// Render `strokes` alone (no slides, no images) on white paper as a PNG of
+/// the page rectangle `(x, y, w, h)`, at `px_per_unit` pixels per document
+/// unit. Near-white ink is darkened as for printing, so ink written on dark
+/// paper stays readable. Runs on any thread: plain stroke data in, bytes out.
+pub fn render_ink_png(
+    strokes: &[InkStroke],
+    (x, y, w, h): (f64, f64, f64, f64),
+    px_per_unit: f64,
+) -> Result<Vec<u8>, String> {
+    let err = |e: cairo::Error| e.to_string();
+    let px = |v: f64| ((v * px_per_unit).ceil() as i32).max(1);
+    let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, px(w), px(h)).map_err(err)?;
+    {
+        let cr = cairo::Context::new(&surface).map_err(err)?;
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        cr.paint().map_err(err)?;
+        cr.scale(px_per_unit, px_per_unit);
+        cr.translate(-x, -y);
+        draw_strokes(&cr, &ink_for_print(strokes, &[]))?;
+    }
+    surface.flush();
+    let mut out = Vec::new();
+    surface
+        .write_to_png(&mut out)
+        .map_err(|e| format!("cannot encode PNG: {e}"))?;
+    Ok(out)
+}
+
 /// Paint `image` into the rectangle (x, y, w, h) of the current user space.
 fn draw_image(
     cr: &cairo::Context,
@@ -635,6 +663,26 @@ mod tests {
         image.png = b"not a png".to_vec();
         let tmp = tempfile::tempdir().unwrap();
         assert!(export_free_pdf(&[image], &[], &tmp.path().join("x.pdf"), Paper::White).is_err());
+    }
+
+    #[test]
+    fn ink_renders_to_a_png_of_the_rectangle_with_white_ink_darkened() {
+        let mut white = line((20.0, 20.0), (80.0, 20.0), 6.0);
+        white.colour = [1.0, 1.0, 1.0, 1.0];
+        let png = render_ink_png(&[white], (10.0, 10.0, 100.0, 20.0), 2.0).unwrap();
+        let img = cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&png)).unwrap();
+        assert_eq!((img.width(), img.height()), (200, 40));
+        let stride = img.stride() as usize;
+        let data = img.take_data().unwrap();
+        let px = |x: usize, y: usize| {
+            u32::from_ne_bytes(
+                data[y * stride + x * 4..y * stride + x * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            ) & 0xff_ffff
+        };
+        assert!(px(100, 20) < 0x50_5050, "ink is dark: {:x}", px(100, 20));
+        assert_eq!(px(190, 35), 0xff_ffff, "paper is white");
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod snap;
 mod state;
 mod store;
 mod transcribe;
+mod transcript;
 
 #[cfg(feature = "gui")]
 mod canvas;
@@ -85,14 +86,66 @@ fn transcribe_cli(args: &[String]) -> i32 {
     }
 }
 
+/// `snotes transcribe-page <page folder>`: the background pipeline, run once
+/// in the foreground. Prints one line per block, never the key.
+fn transcribe_page_cli(args: &[String]) -> i32 {
+    let [dir] = args else {
+        eprintln!("usage: snotes transcribe-page <page folder>");
+        return 2;
+    };
+    let model = transcript::model();
+    eprintln!("model: {model}");
+    if !transcribe::key_is_set() {
+        eprintln!(
+            "note: {} is not set; only unchanged blocks can be kept",
+            transcribe::KEY_VAR
+        );
+    }
+    let t = transcribe::OpenRouter::from_env(transcribe::Curl, &model);
+    let result = transcript::run_page(std::path::Path::new(dir), &t, &mut |block, outcome| {
+        let what = match outcome {
+            transcript::Outcome::Reused => "unchanged, kept".to_string(),
+            transcript::Outcome::Sent => "transcribed".to_string(),
+            transcript::Outcome::Failed(e) => format!("failed: {e}"),
+        };
+        eprintln!("{}: {what}", block.key.heading());
+    });
+    match result {
+        Ok(r) => {
+            eprintln!(
+                "{} blocks: {} transcribed, {} kept, {} failed; transcript.md {}",
+                r.blocks,
+                r.sent,
+                r.reused,
+                r.failed,
+                if r.wrote { "written" } else { "unchanged" }
+            );
+            i32::from(r.failed > 0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// Runs a command-line subcommand, or returns `None` to start normally.
+fn subcommand(args: &[String]) -> Option<i32> {
+    match args.first().map(String::as_str) {
+        Some("transcribe") => Some(transcribe_cli(&args[1..])),
+        Some("transcribe-page") => Some(transcribe_page_cli(&args[1..])),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "gui")]
 fn main() -> gtk4::glib::ExitCode {
     use adw::prelude::*;
     use gtk4::glib;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("transcribe") {
-        return glib::ExitCode::from(transcribe_cli(&args[1..]) as u8);
+    if let Some(code) = subcommand(&args) {
+        return glib::ExitCode::from(code as u8);
     }
 
     // SNOTES_NON_UNIQUE=1 keeps a test run from handing over to a running
@@ -128,8 +181,8 @@ fn main() -> gtk4::glib::ExitCode {
 #[cfg(not(feature = "gui"))]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("transcribe") {
-        std::process::exit(transcribe_cli(&args[1..]));
+    if let Some(code) = subcommand(&args) {
+        std::process::exit(code);
     }
     let engine = engine::InkEngine::new();
     println!(

@@ -84,6 +84,7 @@ pub struct Initial {
     pub pens: PenPrefs,
     pub paper: PaperPattern,
     pub ink: InkSettings,
+    pub transcribe: bool,
 }
 
 /// Told when the user changes a setting in the header.
@@ -98,6 +99,8 @@ pub struct Changes {
     pub paper: Rc<dyn Fn(PaperPattern)>,
     /// A pen setting (pressure, smoothing, eraser, second button) changed.
     pub ink: Rc<dyn Fn(InkSettings)>,
+    /// "Transcribe handwriting" was switched.
+    pub transcribe: Rc<dyn Fn(bool)>,
 }
 
 /// `dark` is the scheme at start.
@@ -1045,6 +1048,18 @@ fn menu(
         on_pointer_draw(on);
     });
     actions.add_action(&draw);
+    let on_transcribe = changes.transcribe.clone();
+    let transcribe =
+        gio::SimpleAction::new_stateful("transcribe", None, &initial.transcribe.to_variant());
+    transcribe.connect_activate(move |action, _| {
+        let on = !action
+            .state()
+            .and_then(|v| v.get::<bool>())
+            .unwrap_or(false);
+        action.set_state(&on.to_variant());
+        on_transcribe(on);
+    });
+    actions.add_action(&transcribe);
     let paper = gio::SimpleAction::new_stateful(
         "paper",
         Some(glib::VariantTy::STRING),
@@ -1079,6 +1094,7 @@ fn menu(
     model.append_section(None, &open);
     let input = gio::Menu::new();
     input.append(Some("Draw with mouse and touch"), Some("bar.pointer-draw"));
+    input.append(Some("Transcribe handwriting"), Some("bar.transcribe"));
     model.append_section(None, &input);
     let looks = gio::Menu::new();
     looks.append(Some("Follow system"), Some("bar.appearance::system"));

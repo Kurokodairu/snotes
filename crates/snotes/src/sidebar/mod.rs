@@ -261,6 +261,24 @@ impl Sidebar {
         self.save_state();
     }
 
+    /// Whether handwriting is transcribed in the background.
+    pub fn transcribe(&self) -> bool {
+        self.inner.state.borrow().transcribe
+    }
+
+    pub fn set_transcribe(&self, on: bool) {
+        self.inner.state.borrow_mut().transcribe = on;
+        self.save_state();
+    }
+
+    /// Tell the user something in a toast (no Undo button).
+    pub fn toast(&self, text: &str) {
+        let toast = adw::Toast::new(text);
+        toast.set_use_markup(false);
+        toast.set_timeout(TOAST_SECS);
+        self.inner.toasts.add_toast(toast);
+    }
+
     pub fn pen_presets(&self) -> [state::PenPreset; state::PRESET_SLOTS] {
         state::fixed_presets(&self.inner.state.borrow().pen_presets)
     }

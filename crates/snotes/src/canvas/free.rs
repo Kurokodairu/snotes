@@ -26,7 +26,7 @@ type ImageSource = (Object, Option<Arc<Vec<u8>>>, PathBuf);
 impl Canvas {
     pub(super) fn open_free(&self, mut free: FreeSession) {
         // Flush the page that is being left.
-        self.save_blocking();
+        self.leave_page();
         let strokes = match free.load_strokes() {
             Ok(s) => s,
             Err(e) => {

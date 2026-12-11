@@ -35,6 +35,9 @@ pub struct UiState {
     pub paper: PaperPattern,
     /// How the pen feels: pressure, smoothing, eraser and second button.
     pub ink: InkSettings,
+    /// Send handwriting to the transcription service in the background
+    /// (opt-in: it uploads the ink).
+    pub transcribe: bool,
 }
 
 /// Pen feel settings for this machine (the pen differs between machines).
@@ -169,6 +172,7 @@ impl Default for UiState {
             custom_colour: None,
             paper: PaperPattern::Plain,
             ink: InkSettings::default(),
+            transcribe: false,
         }
     }
 }
@@ -242,6 +246,7 @@ mod tests {
                 eraser: EraserMode::Partial,
                 side_button: SideButton::Erase,
             },
+            transcribe: true,
             ..UiState::default()
         };
         save(&path, &state).unwrap();
@@ -290,6 +295,16 @@ mod tests {
         assert_eq!(ink.eraser, EraserMode::Partial);
         assert!(ink.smoothing);
         assert_eq!(ink.side_button, SideButton::Select);
+    }
+
+    #[test]
+    fn old_state_files_leave_transcription_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s.json");
+        fs::write(&path, r#"{"schema": 2, "pointer_draw": true, "ink": {}}"#).unwrap();
+        assert!(!load(&path).transcribe);
+        fs::write(&path, r#"{"schema": 2, "transcribe": true}"#).unwrap();
+        assert!(load(&path).transcribe);
     }
 
     #[test]

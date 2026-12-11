@@ -115,3 +115,20 @@ Settings are in the main menu under Pen; each survives a restart and is per mach
 - [ ] Whole strokes: as before, one touch removes the whole stroke.
 - [ ] Second pen button, Select: as before (lasso). Erase: hold the button and touch ink; it erases with the current eraser mode, the toolbar's tool does not change, and the pen writes again when the button is released. Nothing: the pen writes with the button held. The eraser end erases in all three.
 - [ ] Fast-stroke check: start with `SNOTES_LOG_PEN=1 cargo run --features gui`, write fast scribbles and long fast lines. After each stroke a line `stroke points=… duration_ms=… max_gap_ms=… max_step_px=…` appears. Note typical values; a `max_gap_ms` well above ~10 ms or a `max_step_px` much larger than the rest on a fast stroke means dropped points. Send a few lines.
+
+## Transcription
+
+Needs a real key: `export OPENROUTER_API_KEY=…` before starting SnoteS (put a spending limit on the key). The model is `google/gemini-2.5-flash` unless `SNOTES_TRANSCRIBE_MODEL` names another.
+
+- [ ] Fresh state (or an old `state.json`): main menu "Transcribe handwriting" is off, and no `transcript.md` appears anywhere however much you write.
+- [ ] Start without the key, switch it on: one toast says the key is missing. Switch off and on again: no second toast. Restart with the switch on and no key: the toast shows once at start.
+- [ ] With the key and the switch on: write on two slides of a lecture page, then rest the pen. About 15 s after "Saved", the status chip shows "Transcribing…" briefly, then "Saved". `transcript.md` in the page folder has a `## Slide n` section per row with ink, in the right order. Is the text right (Norwegian, maths as `$…$`, `[illegible]`)?
+- [ ] Keep writing within 15 s of each save: nothing is sent until you stop. Write again while "Transcribing…" shows: one more run follows, not several.
+- [ ] Edit one row only: on the next run only that row is sent (check with `snotes transcribe-page <page folder>`, which prints "unchanged, kept" or "transcribed" per block), the others keep their text. Grow a row above it (it moves down): the moved rows are not sent again.
+- [ ] Exercise page: write three groups with a clear gap (two or three lines of empty space) between them: three `## Block n` sections. Write between two groups to close the gap: they become one block.
+- [ ] Ink written in white on dark paper is transcribed too (it is rendered dark on white).
+- [ ] Switch to another page within 15 s of writing: the page you left is transcribed right away.
+- [ ] Wi-Fi off, edit a row, rest the pen: no error appears in the window (a line on stderr only), the old text of that row stays in `transcript.md`, nothing like an error message is in the file. Wi-Fi on, edit anything on the page: the row is sent again.
+- [ ] `transcript.md` reads well in a Markdown viewer (Obsidian): title, headings, text; the `snotes-block` comments are hidden.
+- [ ] Phase 0 test: run `snotes transcribe-page` on 10 real pages with two or three models (`SNOTES_TRANSCRIBE_MODEL=…`; delete `transcript.md` between models, or every block is "unchanged, kept"). Note misreadings.
+- [ ] Syncthing: `transcript.md` syncs like the page; if both machines transcribe the same page, a `.sync-conflict` copy may appear (known gap).

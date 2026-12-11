@@ -54,6 +54,22 @@ pub fn assemble(lib: Library) -> Parts {
 
     canvas.set_paper_pattern(sidebar.paper_pattern());
     canvas.set_ink_settings(sidebar.ink_settings());
+    // Transcription is opt-in; without a key it is told once and stays idle.
+    let key_warned = Rc::new(std::cell::Cell::new(false));
+    let set_transcribe = Rc::new({
+        let sidebar = sidebar.clone();
+        let canvas = canvas.clone();
+        move |on: bool| {
+            canvas.set_transcribe(on);
+            if on && !crate::transcribe::key_is_set() && !key_warned.replace(true) {
+                sidebar.toast(
+                    "Handwriting is not transcribed: OPENROUTER_API_KEY is not set. \
+                     Set it in the environment and restart SnoteS.",
+                );
+            }
+        }
+    });
+    set_transcribe(sidebar.transcribe());
 
     let header = Rc::new(toolbar::build(
         &canvas,
@@ -67,6 +83,7 @@ pub fn assemble(lib: Library) -> Parts {
             },
             paper: sidebar.paper_pattern(),
             ink: sidebar.ink_settings(),
+            transcribe: sidebar.transcribe(),
         },
         toolbar::Changes {
             appearance: Rc::new({
@@ -102,6 +119,13 @@ pub fn assemble(lib: Library) -> Parts {
                 move |ink| {
                     sidebar.set_ink_settings(ink);
                     canvas.set_ink_settings(ink);
+                }
+            }),
+            transcribe: Rc::new({
+                let sidebar = sidebar.clone();
+                move |on| {
+                    sidebar.set_transcribe(on);
+                    set_transcribe(on);
                 }
             }),
         },

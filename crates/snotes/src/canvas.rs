@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 mod free;
 mod selection;
+mod transcription;
 
 type StatusHandler = Box<dyn Fn(&str)>;
 type ToolHandler = Box<dyn Fn(bool)>;
@@ -291,6 +292,8 @@ impl Canvas {
     /// Close the open page (after it was deleted): flush it, then show the
     /// empty canvas.
     pub fn close_page(&self) {
+        // The page is gone: nothing to transcribe.
+        self.cancel_transcription_timer();
         self.save_blocking();
         let imp = self.imp();
         *imp.session.borrow_mut() = None;
@@ -338,7 +341,7 @@ impl Canvas {
 
     fn open_session(&self, mut session: Session) {
         // Flush the page that is being left.
-        self.save_blocking();
+        self.leave_page();
         let strokes = match session.load_strokes() {
             Ok(s) => s,
             Err(e) => {
@@ -406,6 +409,8 @@ impl Canvas {
 
     fn mark_dirty(&self) {
         let imp = self.imp();
+        // The pen is busy: transcription waits until it rests again.
+        self.cancel_transcription_timer();
         imp.dirty.set(true);
         self.status("Unsaved changes…");
         if imp.save_timer.borrow().is_some() {
@@ -454,6 +459,7 @@ impl Canvas {
                         obj.mark_dirty();
                     } else {
                         obj.status_saved();
+                        obj.schedule_transcription();
                     }
                 }
                 Ok(Err(e)) => {
@@ -724,6 +730,11 @@ mod imp {
         pub(super) dirty: Cell<bool>,
         pub(super) saving: Cell<bool>,
         pub(super) save_timer: RefCell<Option<glib::SourceId>>,
+        /// Transcribe handwriting in the background (the menu switch).
+        pub(super) transcribe_on: Cell<bool>,
+        /// The idle timer of the page waiting to be transcribed.
+        pub(super) transcribe_timer: RefCell<Option<(glib::SourceId, PathBuf)>>,
+        pub(super) transcribe_queue: RefCell<crate::transcript::RunQueue>,
         pub(super) status: RefCell<Option<StatusHandler>>,
         /// Dark paper (the dark colour scheme). Ink is drawn as stored.
         pub(super) dark: Cell<bool>,
