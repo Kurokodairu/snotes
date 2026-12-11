@@ -282,6 +282,15 @@ impl Sidebar {
         self.save_state();
     }
 
+    pub fn ink_settings(&self) -> state::InkSettings {
+        self.inner.state.borrow().ink
+    }
+
+    pub fn set_ink_settings(&self, ink: state::InkSettings) {
+        self.inner.state.borrow_mut().ink = ink;
+        self.save_state();
+    }
+
     pub fn paper_pattern(&self) -> state::PaperPattern {
         self.inner.state.borrow().paper
     }

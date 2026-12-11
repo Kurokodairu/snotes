@@ -8,13 +8,16 @@ mod selection;
 pub use selection::{SELECTION_FRAME_PAD, STROKE_CONTENT_MIME};
 
 use crate::snap::{SnapDetector, SnapEvent};
-use rnote_compose::builders::ShapeBuilderType;
+use crate::state::{EraserMode, InkSettings, PenPressure, SideButton};
+use rnote_compose::builders::{PenPathBuilderType, ShapeBuilderType};
 use rnote_compose::penevent::PenEvent;
 use rnote_compose::penpath::Element;
+use rnote_compose::style::PressureCurve;
 use rnote_engine::document::background::PatternStyle;
 use rnote_engine::engine::{EngineConfig, EngineConfigShared};
 use rnote_engine::engine::{EngineTask, EngineTaskReceiver};
 use rnote_engine::pens::pensconfig::brushconfig::BrushStyle;
+use rnote_engine::pens::pensconfig::eraserconfig::EraserStyle;
 use rnote_engine::pens::pensconfig::selectorconfig::SelectorStyle;
 use rnote_engine::pens::pensconfig::toolsconfig::ToolStyle;
 use rnote_engine::pens::{PenMode, PenStyle};
@@ -51,6 +54,27 @@ pub enum PenTool {
     /// The stylus' side button is held: the stroke selects, whatever tool the
     /// toolbar shows.
     Selector,
+}
+
+impl PenTool {
+    /// The tool for a stroke made with the second button held, as set in the
+    /// menu. The eraser end is not changed by the button.
+    pub fn with_side_button(self, button: SideButton) -> PenTool {
+        match (self, button) {
+            (PenTool::Pen, SideButton::Select) => PenTool::Selector,
+            (PenTool::Pen, SideButton::Erase) => PenTool::Eraser,
+            (tool, _) => tool,
+        }
+    }
+}
+
+/// rnote's pressure curve for a pressure setting.
+fn pressure_curve(pressure: PenPressure) -> PressureCurve {
+    match pressure {
+        PenPressure::Light => PressureCurve::Sqrt,
+        PenPressure::Normal => PressureCurve::Linear,
+        PenPressure::Firm => PressureCurve::Pow2,
+    }
 }
 
 /// The tool selected in the toolbar. The stylus eraser end overrides it while touching.
@@ -153,6 +177,8 @@ pub struct InkEngine {
     stroke_tool: PenTool,
     /// Where the last finished ink stroke ended, until taken.
     stroke_end: Option<(f64, f64)>,
+    /// Curve applied to the pen's pressure as it comes in.
+    pressure_curve: PressureCurve,
 }
 
 impl InkEngine {
@@ -188,7 +214,33 @@ impl InkEngine {
             stroke_start: None,
             stroke_tool: PenTool::Pen,
             stroke_end: None,
+            pressure_curve: PressureCurve::Linear,
         }
+    }
+
+    /// Pen feel from the menu: pressure curve, smoothing and eraser mode.
+    ///
+    /// The pressure curve is applied to the pen's pressure on the way in,
+    /// with rnote's curve maths, and the brushes keep their linear curve.
+    /// Pages store points and pressure only (no curve), so a stroke must look
+    /// the same when it is reloaded or exported: setting rnote's per-style
+    /// curve would only hold until the page is reopened.
+    pub fn set_ink_settings(&mut self, settings: InkSettings) -> Update {
+        self.pressure_curve = pressure_curve(settings.pressure);
+        let mut config = self.config.write();
+        let pens = &mut config.pens_config;
+        // Modeled is rnote's default; both builders make straight segments
+        // through their points, which is what pages store.
+        pens.brush_config.builder_type = if settings.smoothing {
+            PenPathBuilderType::Modeled
+        } else {
+            PenPathBuilderType::Simple
+        };
+        pens.eraser_config.style = match settings.eraser {
+            EraserMode::WholeStrokes => EraserStyle::TrashCollidingStrokes,
+            EraserMode::Partial => EraserStyle::SplitCollidingStrokes,
+        };
+        Update::default()
     }
 
     #[cfg(test)]
@@ -463,6 +515,13 @@ impl InkEngine {
     fn to_doc(&self, sample: PenSample) -> Element {
         let doc = self.to_doc_raw(sample);
         Element::new(nalgebra::vector![doc.x.max(0.0), doc.y], sample.pressure)
+    }
+
+    /// The stylus pressure after the menu's pressure curve. Only real pen
+    /// pressure goes through it: mouse and finger strokes keep their fixed
+    /// pressure, so the setting never changes their width.
+    pub fn pen_pressure(&self, raw: f64) -> f64 {
+        self.pressure_curve.apply(1.0, raw.clamp(0.0, 1.0))
     }
 
     pub fn pen_down(&mut self, sample: PenSample, tool: PenTool, now: Instant) -> Update {
@@ -1156,5 +1215,142 @@ mod tests {
         // Two separate strokes: one undo leaves the first one intact.
         e.undo(Instant::now());
         assert_eq!(e.undo_depth(), 1);
+    }
+
+    /// One stroke at a steady `pressure`, returned as its stored pressures.
+    fn pressures_with(settings: InkSettings, pressure: f64) -> Vec<f64> {
+        let mut e = active();
+        e.set_ink_settings(settings);
+        let t = Instant::now();
+        let pressure = e.pen_pressure(pressure);
+        let at = |i: u32| PenSample {
+            x: 100.0 + 20.0 * f64::from(i),
+            y: 200.0,
+            pressure,
+        };
+        e.pen_proximity(at(0), PenTool::Pen, t);
+        for i in 0..=10 {
+            e.pen_down(
+                at(i),
+                PenTool::Pen,
+                t + Duration::from_millis(8 * u64::from(i)),
+            );
+        }
+        e.pen_proximity(at(10), PenTool::Pen, t + Duration::from_millis(90));
+        let (strokes, _) = e.export_strokes();
+        assert_eq!(strokes.len(), 1);
+        strokes[0].points.iter().map(|p| p[2]).collect()
+    }
+
+    #[test]
+    fn default_ink_settings_are_rnotes_defaults() {
+        let e = active();
+        let defaults = EngineConfig::default().pens_config;
+        let mut e2 = active();
+        e2.set_ink_settings(InkSettings::default());
+        for engine in [&e, &e2] {
+            let cfg = engine.config.read();
+            assert!(matches!(
+                (
+                    cfg.pens_config.brush_config.builder_type,
+                    defaults.brush_config.builder_type
+                ),
+                (PenPathBuilderType::Modeled, PenPathBuilderType::Modeled)
+            ));
+            assert!(matches!(
+                cfg.pens_config.eraser_config.style,
+                EraserStyle::TrashCollidingStrokes
+            ));
+            assert!(matches!(engine.pressure_curve, PressureCurve::Linear));
+        }
+    }
+
+    #[test]
+    fn normal_pressure_is_stored_as_it_comes_in() {
+        let settings = InkSettings {
+            smoothing: false,
+            ..InkSettings::default()
+        };
+        for p in pressures_with(settings, 0.25) {
+            assert!((p - 0.25).abs() < 1e-9, "{p}");
+        }
+    }
+
+    #[test]
+    fn light_and_firm_pressure_bend_the_curve() {
+        let with = |pressure| {
+            pressures_with(
+                InkSettings {
+                    pressure,
+                    smoothing: false,
+                    ..InkSettings::default()
+                },
+                0.25,
+            )
+        };
+        assert!(with(PenPressure::Light)
+            .iter()
+            .all(|p| (p - 0.5).abs() < 1e-9));
+        assert!(with(PenPressure::Firm)
+            .iter()
+            .all(|p| (p - 0.0625).abs() < 1e-9));
+        // Full pressure stays full either way.
+        for pressure in [PenPressure::Light, PenPressure::Firm] {
+            let full = pressures_with(
+                InkSettings {
+                    pressure,
+                    smoothing: false,
+                    ..InkSettings::default()
+                },
+                1.0,
+            );
+            assert!(full.iter().all(|p| (p - 1.0).abs() < 1e-9));
+        }
+    }
+
+    #[test]
+    fn smoothing_switches_the_path_builder_and_both_draw() {
+        let mut e = active();
+        e.set_ink_settings(InkSettings {
+            smoothing: false,
+            ..InkSettings::default()
+        });
+        assert!(matches!(
+            e.config.read().pens_config.brush_config.builder_type,
+            PenPathBuilderType::Simple
+        ));
+        stroke(&mut e, PenTool::Pen, (100.0, 100.0), (300.0, 120.0));
+        e.set_ink_settings(InkSettings::default());
+        assert!(matches!(
+            e.config.read().pens_config.brush_config.builder_type,
+            PenPathBuilderType::Modeled
+        ));
+        stroke(&mut e, PenTool::Pen, (100.0, 200.0), (300.0, 220.0));
+        assert_eq!(ink_count(&e), 2);
+    }
+
+    #[test]
+    fn the_second_button_does_what_the_menu_says() {
+        use SideButton::*;
+        assert_eq!(PenTool::Pen.with_side_button(Select), PenTool::Selector);
+        assert_eq!(PenTool::Pen.with_side_button(Erase), PenTool::Eraser);
+        assert_eq!(PenTool::Pen.with_side_button(Nothing), PenTool::Pen);
+        for button in [Select, Erase, Nothing] {
+            assert_eq!(PenTool::Eraser.with_side_button(button), PenTool::Eraser);
+        }
+    }
+
+    #[test]
+    fn a_stroke_with_the_button_set_to_erase_erases_and_keeps_the_tool() {
+        let mut e = active();
+        stroke(&mut e, PenTool::Pen, (100.0, 200.0), (300.0, 200.0));
+        e.take_stroke_end();
+        let tool = PenTool::Pen.with_side_button(SideButton::Erase);
+        stroke(&mut e, tool, (200.0, 150.0), (200.0, 250.0));
+        assert_eq!(ink_count(&e), 0);
+        assert_eq!(e.take_stroke_end(), None);
+        stroke(&mut e, PenTool::Pen, (100.0, 300.0), (300.0, 300.0));
+        assert_eq!(ink_count(&e), 1);
+        assert_eq!(e.tool(), Tool::Pen);
     }
 }

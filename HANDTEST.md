@@ -96,3 +96,22 @@ to try it on a copy of your notes).
 - [ ] With a pasted image selected (Image tool) and no ink selection, Delete still removes the image. Ctrl+V with an image on the clipboard still pastes it on exercise pages.
 - [ ] Undo and redo after each action bring the selection and the ink back in step. Escape releases the selection and the toolbar's tool draws again at once (with the Lasso tool, the lasso stays).
 - [ ] With ink selected, resize the window (or tile it): the bar stays above the selection and inside the canvas.
+
+## Ink polish
+
+Settings are in the main menu under Pen; each survives a restart and is per machine.
+
+- [ ] Fresh state (or an old `state.json`): Pen pressure is Normal, Smooth strokes is on, Eraser is Whole strokes, Second pen button is Select. Writing feels exactly as before.
+- [ ] Pen pressure: write the same word with a light and a firm hand under Light touch, Normal and Firm touch. Light touch gives thick lines with little pressure, Firm touch needs a hard press for a thick line. Which one suits the Yoga's pen?
+- [ ] Close and reopen a page written with Light touch and with Firm touch, and export it to PDF: the strokes look the same as when written (the curve is stored in the points).
+- [ ] Mouse and finger drawing ("Draw with mouse and touch" on) ignore the pressure setting: the same width under Light touch, Normal and Firm touch.
+- [ ] Smooth strokes off: fast handwriting and small letters (e.g. "e", "s", digits) look rawer and follow the pen more closely, with no lag at the stroke's end. On: as before. Which is better on the Yoga? Reopen the page: both kinds look as written.
+- [ ] Eraser, Partial: rub across the middle of a long stroke with the eraser end, and with the Eraser tool. Only the part under the eraser goes; both ends stay. Undo brings the whole stroke back in one step; redo erases again.
+- [ ] Partial eraser on a deck page: erase part of a stroke near the bottom of a row, then write in the row's 50-unit band: the row still grows. Move to another row: empty space still collapses. "Saved" appears after the erase.
+- [ ] Partial eraser across shapes (line, rectangle, axes, grid lines): shapes are removed whole (rnote only splits pen strokes).
+- [ ] Partial eraser on an exercise page with pasted images: erase over and next to an image. The image stays, does not move; undo and redo still bring back image moves and pastes in the right order.
+- [ ] Partial eraser hard against the left page edge, zoomed far out, with rows above and below: row heights do not change; close and reopen, the rows are as before.
+- [ ] Erase part of a stroke that crosses a row's bottom line, then grow a row above it: note whether the lower piece moves with the row below (a split piece belongs to the row its first point is in).
+- [ ] Whole strokes: as before, one touch removes the whole stroke.
+- [ ] Second pen button, Select: as before (lasso). Erase: hold the button and touch ink; it erases with the current eraser mode, the toolbar's tool does not change, and the pen writes again when the button is released. Nothing: the pen writes with the button held. The eraser end erases in all three.
+- [ ] Fast-stroke check: start with `SNOTES_LOG_PEN=1 cargo run --features gui`, write fast scribbles and long fast lines. After each stroke a line `stroke points=… duration_ms=… max_gap_ms=… max_step_px=…` appears. Note typical values; a `max_gap_ms` well above ~10 ms or a `max_step_px` much larger than the rest on a fast stroke means dropped points. Send a few lines.

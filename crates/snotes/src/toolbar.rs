@@ -6,7 +6,9 @@ use crate::canvas::Canvas;
 use crate::engine::{Rgba, ShapeKind, Tool};
 use crate::export::Paper;
 use crate::icons::{self, Icon};
-use crate::state::{self, Appearance, PaperPattern, PenPreset};
+use crate::state::{
+    self, Appearance, EraserMode, InkSettings, PaperPattern, PenPreset, PenPressure, SideButton,
+};
 use adw::prelude::*;
 use gtk4::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
@@ -81,6 +83,7 @@ pub struct Initial {
     pub pointer_draw: bool,
     pub pens: PenPrefs,
     pub paper: PaperPattern,
+    pub ink: InkSettings,
 }
 
 /// Told when the user changes a setting in the header.
@@ -93,6 +96,8 @@ pub struct Changes {
     pub pens: Rc<dyn Fn(PenPrefs)>,
     /// Plain or squared paper was picked.
     pub paper: Rc<dyn Fn(PaperPattern)>,
+    /// A pen setting (pressure, smoothing, eraser, second button) changed.
+    pub ink: Rc<dyn Fn(InkSettings)>,
 }
 
 /// `dark` is the scheme at start.
@@ -1058,6 +1063,7 @@ fn menu(
         });
     });
     actions.add_action(&paper);
+    ink_actions(&actions, initial.ink, changes.ink.clone());
     bar.insert_action_group("bar", Some(&actions));
 
     let model = gio::Menu::new();
@@ -1083,6 +1089,7 @@ fn menu(
     sheets.append(Some("Plain"), Some("bar.paper::plain"));
     sheets.append(Some("Squared"), Some("bar.paper::squared"));
     model.append_section(Some("Paper"), &sheets);
+    model.append_section(Some("Pen"), &ink_menu());
 
     let button = gtk4::MenuButton::new();
     button.set_icon_name("open-menu-symbolic");
@@ -1090,6 +1097,133 @@ fn menu(
     button.add_css_class("flat");
     button.set_menu_model(Some(&model));
     (button, export_section)
+}
+
+/// Names of the pen settings in action targets, and back.
+fn pressure_name(p: PenPressure) -> &'static str {
+    match p {
+        PenPressure::Light => "light",
+        PenPressure::Normal => "normal",
+        PenPressure::Firm => "firm",
+    }
+}
+
+fn eraser_name(e: EraserMode) -> &'static str {
+    match e {
+        EraserMode::WholeStrokes => "whole",
+        EraserMode::Partial => "partial",
+    }
+}
+
+fn button_name(b: SideButton) -> &'static str {
+    match b {
+        SideButton::Select => "select",
+        SideButton::Erase => "erase",
+        SideButton::Nothing => "nothing",
+    }
+}
+
+/// The pen settings' menu actions. Each change hands on the whole set.
+fn ink_actions(
+    actions: &gio::SimpleActionGroup,
+    initial: InkSettings,
+    on_change: Rc<dyn Fn(InkSettings)>,
+) {
+    let current = Rc::new(Cell::new(initial));
+    let choice = |name: &str, value: &str, apply: fn(&mut InkSettings, &str)| {
+        let action = gio::SimpleAction::new_stateful(
+            name,
+            Some(glib::VariantTy::STRING),
+            &value.to_variant(),
+        );
+        let (current, on_change) = (current.clone(), on_change.clone());
+        action.connect_activate(move |action, value| {
+            let Some(value) = value else { return };
+            action.set_state(value);
+            let mut ink = current.get();
+            apply(&mut ink, value.str().unwrap_or_default());
+            current.set(ink);
+            on_change(ink);
+        });
+        actions.add_action(&action);
+    };
+    choice("pressure", pressure_name(initial.pressure), |ink, v| {
+        ink.pressure = match v {
+            "light" => PenPressure::Light,
+            "firm" => PenPressure::Firm,
+            _ => PenPressure::Normal,
+        };
+    });
+    choice("eraser", eraser_name(initial.eraser), |ink, v| {
+        ink.eraser = match v {
+            "partial" => EraserMode::Partial,
+            _ => EraserMode::WholeStrokes,
+        };
+    });
+    choice("side-button", button_name(initial.side_button), |ink, v| {
+        ink.side_button = match v {
+            "erase" => SideButton::Erase,
+            "nothing" => SideButton::Nothing,
+            _ => SideButton::Select,
+        };
+    });
+    let smooth =
+        gio::SimpleAction::new_stateful("smoothing", None, &initial.smoothing.to_variant());
+    smooth.connect_activate(move |action, _| {
+        let on = !action.state().and_then(|v| v.get::<bool>()).unwrap_or(true);
+        action.set_state(&on.to_variant());
+        let mut ink = current.get();
+        ink.smoothing = on;
+        current.set(ink);
+        on_change(ink);
+    });
+    actions.add_action(&smooth);
+}
+
+/// The main menu's Pen section.
+fn ink_menu() -> gio::Menu {
+    let radio = |items: &[(&str, &str)], action: &str| {
+        let menu = gio::Menu::new();
+        for (label, value) in items {
+            menu.append(Some(label), Some(&format!("bar.{action}::{value}")));
+        }
+        menu
+    };
+    let section = gio::Menu::new();
+    section.append_submenu(
+        Some("Pen pressure"),
+        &radio(
+            &[
+                ("Light touch", pressure_name(PenPressure::Light)),
+                ("Normal", pressure_name(PenPressure::Normal)),
+                ("Firm touch", pressure_name(PenPressure::Firm)),
+            ],
+            "pressure",
+        ),
+    );
+    section.append(Some("Smooth strokes"), Some("bar.smoothing"));
+    section.append_submenu(
+        Some("Eraser"),
+        &radio(
+            &[
+                ("Whole strokes", eraser_name(EraserMode::WholeStrokes)),
+                ("Partial", eraser_name(EraserMode::Partial)),
+            ],
+            "eraser",
+        ),
+    );
+    section.append_submenu(
+        Some("Second pen button"),
+        &radio(
+            &[
+                ("Select", button_name(SideButton::Select)),
+                ("Erase", button_name(SideButton::Erase)),
+                ("Nothing", button_name(SideButton::Nothing)),
+            ],
+            "side-button",
+        ),
+    );
+    section
 }
 
 /// Ask for a PDF to import (used by the sidebar's New page menu).

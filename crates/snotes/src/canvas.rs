@@ -5,7 +5,7 @@ use crate::engine::pdf;
 use crate::engine::{InkEngine, PenSample, PenTool, Rgba, Tool, Update};
 use crate::free::{FreeSavePlan, FreeSession};
 use crate::session::{SavePlan, Session};
-use crate::state::PaperPattern;
+use crate::state::{InkSettings, PaperPattern};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, gio, glib, graphene, gsk, Native};
@@ -144,6 +144,14 @@ impl Canvas {
     pub fn set_paper_pattern(&self, pattern: PaperPattern) {
         self.imp().paper_pattern.set(pattern);
         self.queue_draw();
+    }
+
+    /// Pen feel from the menu: pressure, smoothing, eraser mode and what the
+    /// pen's second button does.
+    pub fn set_ink_settings(&self, settings: InkSettings) {
+        self.imp().side_button_action.set(settings.side_button);
+        let update = self.imp().engine.borrow_mut().set_ink_settings(settings);
+        self.apply(update);
     }
 
     pub fn set_pen_style(&self, colour: Rgba, width: f64) {
@@ -677,8 +685,12 @@ mod imp {
         /// A stylus side button (button 2 or 3) is held. It turns the stroke
         /// into a selection, like OneNote's second pen button.
         pub(super) side_button: Cell<bool>,
+        /// What a stroke with the side button held does.
+        pub(super) side_button_action: Cell<crate::state::SideButton>,
         /// Print every raw pen event to stderr (set `SNOTES_LOG_PEN=1`).
         pub(super) log_pen: Cell<bool>,
+        /// Samples of the pen stroke being drawn, for the log's per-stroke line.
+        pub(super) stroke_stats: RefCell<crate::pen_stats::StrokeStats>,
         /// Last cumulative drag offset / pinch scale, to turn them into deltas.
         pub(super) drag_last: Cell<(f64, f64)>,
         pub(super) zoom_last: Cell<f64>,
@@ -1042,6 +1054,7 @@ mod imp {
 
         fn handle_event(&self, event: &gdk::Event) -> glib::Propagation {
             let now = Instant::now();
+            let was = self.pen_state.get();
             let stylus = event.device_tool().is_some();
             let mut tool = match event.device_tool().map(|t| t.tool_type()) {
                 Some(gdk::DeviceToolType::Eraser) => PenTool::Eraser,
@@ -1134,7 +1147,7 @@ mod imp {
                 && tool == PenTool::Pen
                 && (self.side_button.get() || event.modifier_state().intersects(side_mask))
             {
-                tool = PenTool::Selector;
+                tool = tool.with_side_button(self.side_button_action.get());
             }
 
             let Some(samples) = self.samples(event, now, stylus) else {
@@ -1166,6 +1179,9 @@ mod imp {
                 return glib::Propagation::Stop;
             }
 
+            if self.log_pen.get() && stylus {
+                self.log_stroke(was, state, &samples);
+            }
             let mut update = Update::default();
             {
                 let mut engine = self.engine.borrow_mut();
@@ -1193,6 +1209,23 @@ mod imp {
                 self.pan_last.set(Some((x, y)));
             } else {
                 self.pan_last.set(None);
+            }
+        }
+
+        /// Fast-stroke check (`SNOTES_LOG_PEN=1`): collect the samples of a
+        /// pen stroke and print one line about them when the tip lifts.
+        fn log_stroke(&self, was: PenState, state: PenState, samples: &[(PenSample, Instant)]) {
+            let mut stats = self.stroke_stats.borrow_mut();
+            if state == PenState::Down && was != PenState::Down && !stats.is_empty() {
+                // The last lift never reached the canvas: report that stroke now.
+                eprintln!("{}", stats.finish());
+            }
+            if state == PenState::Down {
+                for (sample, at) in samples {
+                    stats.push(sample.x, sample.y, *at);
+                }
+            } else if was == PenState::Down && !stats.is_empty() {
+                eprintln!("{}", stats.finish());
             }
         }
 
@@ -1246,7 +1279,9 @@ mod imp {
                         continue;
                     };
                     let pressure = if stylus {
-                        axes[axis_idx(gdk::AxisUse::Pressure)]
+                        self.engine
+                            .borrow()
+                            .pen_pressure(axes[axis_idx(gdk::AxisUse::Pressure)])
                     } else {
                         0.5
                     };
@@ -1258,7 +1293,9 @@ mod imp {
             let (ex, ey) = event.position()?;
             let (x, y) = to_widget(ex, ey)?;
             let pressure = if stylus {
-                event.axis(gdk::AxisUse::Pressure).unwrap_or(0.0)
+                self.engine
+                    .borrow()
+                    .pen_pressure(event.axis(gdk::AxisUse::Pressure).unwrap_or(0.0))
             } else {
                 0.5
             };

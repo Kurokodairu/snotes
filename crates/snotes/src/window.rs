@@ -53,6 +53,7 @@ pub fn assemble(lib: Library) -> Parts {
     canvas.set_pointer_draw(sidebar.pointer_draw());
 
     canvas.set_paper_pattern(sidebar.paper_pattern());
+    canvas.set_ink_settings(sidebar.ink_settings());
 
     let header = Rc::new(toolbar::build(
         &canvas,
@@ -65,6 +66,7 @@ pub fn assemble(lib: Library) -> Parts {
                 custom: sidebar.custom_colour(),
             },
             paper: sidebar.paper_pattern(),
+            ink: sidebar.ink_settings(),
         },
         toolbar::Changes {
             appearance: Rc::new({
@@ -92,6 +94,14 @@ pub fn assemble(lib: Library) -> Parts {
                 move |paper| {
                     sidebar.set_paper_pattern(paper);
                     canvas.set_paper_pattern(paper);
+                }
+            }),
+            ink: Rc::new({
+                let sidebar = sidebar.clone();
+                let canvas = canvas.clone();
+                move |ink| {
+                    sidebar.set_ink_settings(ink);
+                    canvas.set_ink_settings(ink);
                 }
             }),
         },

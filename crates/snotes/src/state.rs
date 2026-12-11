@@ -33,6 +33,67 @@ pub struct UiState {
     pub custom_colour: Option<[f32; 3]>,
     /// Paper pattern for all pages (a view setting, not stored in pages).
     pub paper: PaperPattern,
+    /// How the pen feels: pressure, smoothing, eraser and second button.
+    pub ink: InkSettings,
+}
+
+/// Pen feel settings for this machine (the pen differs between machines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InkSettings {
+    pub pressure: PenPressure,
+    /// Smooth the pen's path while writing (rnote's modelled path); off
+    /// keeps the raw points.
+    pub smoothing: bool,
+    pub eraser: EraserMode,
+    /// What the pen's second button does while held.
+    pub side_button: SideButton,
+}
+
+impl Default for InkSettings {
+    fn default() -> Self {
+        Self {
+            pressure: PenPressure::Normal,
+            smoothing: true,
+            eraser: EraserMode::WholeStrokes,
+            side_button: SideButton::Select,
+        }
+    }
+}
+
+/// How hard the pen has to press for a full-width line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PenPressure {
+    /// A light touch already gives a thick line.
+    Light,
+    /// Width follows pressure.
+    #[default]
+    Normal,
+    /// Only a firm press gives a thick line.
+    Firm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EraserMode {
+    /// Touching a stroke removes all of it.
+    #[default]
+    WholeStrokes,
+    /// Only the part under the eraser goes; the rest is split off.
+    Partial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SideButton {
+    /// The stroke selects ink (lasso).
+    #[default]
+    Select,
+    /// The stroke erases.
+    Erase,
+    /// The button is ignored: the pen writes.
+    Nothing,
 }
 
 /// One saved pen.
@@ -107,6 +168,7 @@ impl Default for UiState {
             pen_presets: default_presets().to_vec(),
             custom_colour: None,
             paper: PaperPattern::Plain,
+            ink: InkSettings::default(),
         }
     }
 }
@@ -174,6 +236,12 @@ mod tests {
             ],
             custom_colour: Some([0.5, 0.25, 0.75]),
             paper: PaperPattern::Squared,
+            ink: InkSettings {
+                pressure: PenPressure::Firm,
+                smoothing: false,
+                eraser: EraserMode::Partial,
+                side_button: SideButton::Erase,
+            },
             ..UiState::default()
         };
         save(&path, &state).unwrap();
@@ -198,6 +266,30 @@ mod tests {
         assert_eq!(state.pen_presets, default_presets().to_vec());
         assert_eq!(state.custom_colour, None);
         assert_eq!(state.paper, PaperPattern::Plain);
+        assert_eq!(state.ink, InkSettings::default());
+    }
+
+    #[test]
+    fn old_state_files_get_todays_pen_behaviour() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s.json");
+        // A state file from before the ink settings existed.
+        fs::write(
+            &path,
+            r#"{"schema": 2, "pointer_draw": true, "paper": "squared", "pen_presets": []}"#,
+        )
+        .unwrap();
+        let ink = load(&path).ink;
+        assert_eq!(ink.pressure, PenPressure::Normal);
+        assert!(ink.smoothing);
+        assert_eq!(ink.eraser, EraserMode::WholeStrokes);
+        assert_eq!(ink.side_button, SideButton::Select);
+        // A partly written ink block keeps the defaults for the rest.
+        fs::write(&path, r#"{"schema": 2, "ink": {"eraser": "partial"}}"#).unwrap();
+        let ink = load(&path).ink;
+        assert_eq!(ink.eraser, EraserMode::Partial);
+        assert!(ink.smoothing);
+        assert_eq!(ink.side_button, SideButton::Select);
     }
 
     #[test]

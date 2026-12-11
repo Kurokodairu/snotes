@@ -6,6 +6,7 @@ mod export;
 mod free;
 mod layout;
 mod library;
+mod pen_stats;
 #[cfg(test)]
 mod pipeline_tests;
 mod session;

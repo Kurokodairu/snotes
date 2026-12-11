@@ -326,6 +326,7 @@ impl InkEngine {
 mod tests {
     use super::super::{PenSample, PenTool, Rgba, ShapeKind, Tool};
     use super::*;
+    use crate::state::{EraserMode, InkSettings};
     use std::time::{Duration, Instant};
 
     fn active() -> InkEngine {
@@ -533,15 +534,84 @@ mod tests {
         assert_eq!(e.boundary_ys(), [0.0, 450.0]);
     }
 
-    #[test]
-    fn the_eraser_cannot_reach_the_anchors() {
+    fn with_eraser(mode: EraserMode) -> InkEngine {
         let mut e = active();
-        e.import_strokes(&[], &[0.0, 300.0]);
+        e.set_ink_settings(InkSettings {
+            eraser: mode,
+            ..InkSettings::default()
+        });
+        e
+    }
+
+    #[test]
+    fn neither_eraser_can_reach_the_anchors() {
+        for mode in [EraserMode::WholeStrokes, EraserMode::Partial] {
+            let mut e = with_eraser(mode);
+            e.import_strokes(&[], &[0.0, 300.0]);
+            e.set_tool(Tool::Eraser);
+            // Sweep the whole left side of the page, starting inside it.
+            draw(&mut e, (90.0, 0.0), (90.0, 600.0));
+            draw(&mut e, (96.0, 296.0), (-900.0, 296.0));
+            // Zoomed far out the anchors are on screen, and still out of reach.
+            e.zoom_by(1e-3, 0.0, 0.0);
+            draw(&mut e, (5.0, 0.0), (5.0, 600.0));
+            draw(&mut e, (6.0, 300.0), (-900.0, 300.0));
+            assert_eq!(e.boundary_ys(), [0.0, 300.0], "{mode:?}");
+            assert!(!e.has_ink(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_partial_eraser_splits_ink_and_leaves_the_anchors_whole() {
+        let mut e = with_eraser(EraserMode::Partial);
+        let line = InkStroke {
+            tool: InkTool::Pen,
+            colour: [0.0, 0.0, 0.0, 1.0],
+            width: 2.0,
+            points: (0..=40)
+                .map(|i| [10.0 + 10.0 * f64::from(i), 150.0, 0.5])
+                .collect(),
+        };
+        // Rows at 0 and 300 (a deck page), the marker of a free page is the same kind.
+        e.import_strokes(std::slice::from_ref(&line), &[0.0, 300.0]);
         e.set_tool(Tool::Eraser);
-        // Sweep the whole left side of the page, starting inside it.
-        draw(&mut e, (90.0, 0.0), (90.0, 600.0));
-        draw(&mut e, (96.0, 296.0), (-900.0, 296.0));
+        let t = Instant::now();
+        let at = |y: f64| PenSample {
+            x: 300.0,
+            y,
+            pressure: 0.5,
+        };
+        // Cross the line once, from above the page edge to below it (page
+        // y = widget y - 96), across the anchors' rows.
+        let mut update = e.pen_proximity(at(0.0), PenTool::Pen, t);
+        for i in 0..=60 {
+            update.merge(e.pen_down(at(10.0 * f64::from(i)), PenTool::Pen, t));
+        }
+        update.merge(e.pen_proximity(at(600.0), PenTool::Pen, t));
+        let (strokes, skipped) = e.export_strokes();
+        assert_eq!((strokes.len(), skipped), (2, 0), "split in two");
+        assert!(strokes.iter().all(|s| s.points.len() < line.points.len()));
         assert_eq!(e.boundary_ys(), [0.0, 300.0]);
+        // Autosave is asked for, as after a whole-stroke erase; no row grows.
+        assert!(update.modified);
+        assert_eq!(e.take_stroke_end(), None);
+        // One undo step brings the whole line back.
+        e.undo(Instant::now());
+        assert_eq!(e.export_strokes().0, vec![line]);
+        assert_eq!(e.boundary_ys(), [0.0, 300.0]);
+    }
+
+    #[test]
+    fn rows_still_grow_and_shift_after_a_partial_erase() {
+        let mut e = with_eraser(EraserMode::Partial);
+        e.import_strokes(&[], &[0.0, 300.0, 650.0]);
+        draw(&mut e, (100.0, 200.0), (400.0, 200.0));
+        e.set_tool(Tool::Eraser);
+        draw(&mut e, (250.0, 150.0), (250.0, 250.0));
+        assert_eq!(e.export_strokes().0.len(), 2);
+        e.insert_vertical_space(300.0, 150.0, Instant::now());
+        assert_eq!(e.boundary_ys(), [0.0, 450.0, 800.0]);
+        assert_eq!(e.export_strokes().0.len(), 2, "pieces above stay put");
     }
 
     #[test]
