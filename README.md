@@ -28,3 +28,7 @@ packaging/uninstall-user.sh
 ```
 
 The library lives in `$SNOTES_ROOT` or `~/Documents/SnoteS`.
+
+## Handwriting to text (optional)
+
+Turn on "Transcribe handwriting" in the main menu and set `OPENROUTER_API_KEY`. Each page then gets a `transcript.md` next to its ink, written in the background; only changed rows are sent again. Choose the model with `SNOTES_TRANSCRIBE_MODEL`. `snotes transcribe-page <page folder>` does the same for one page from the shell. The sidebar search finds words in slides and in transcribed handwriting.
