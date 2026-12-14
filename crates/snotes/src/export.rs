@@ -7,9 +7,8 @@ use crate::engine::ink::{draw_strokes, InkStroke};
 use crate::engine::pdf;
 use crate::layout::DeckLayout;
 use crate::store::Object;
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// A4 portrait at 96 dpi, in document units.
 pub const PAGE_W: f64 = 794.0;
@@ -35,7 +34,7 @@ pub enum Paper {
 }
 
 /// The dark paper colour, shared with the canvas.
-pub const DARK_PAPER: (f64, f64, f64) = (0.118, 0.118, 0.129);
+pub const DARK_PAPER: (f64, f64, f64) = (0.110, 0.106, 0.125);
 
 /// Ink for printing on white paper. Opaque near-white and light grey strokes
 /// get their lightness inverted (white becomes black) unless the centre of
@@ -167,7 +166,9 @@ pub fn export_pdf(
     paper: Paper,
 ) -> Result<(), String> {
     let bands = plan_pages(layout, strokes);
-    let mut slides: HashMap<u32, cairo::ImageSurface> = HashMap::new();
+    let pdf = pdf::Deck::parse(std::sync::Arc::new(pdf_bytes.to_vec()))?;
+    // Bands run from top to bottom. Only a split slide is needed again.
+    let mut previous: Option<(u32, cairo::ImageSurface)> = None;
     let printed;
     let strokes = if paper == Paper::WhiteForPrint {
         let keep: Vec<_> = (0..layout.len()).map(|i| layout.slide_rect(i)).collect();
@@ -177,23 +178,16 @@ pub fn export_pdf(
         strokes
     };
     write_pdf(&bands, strokes, dest, paper, |cr, band| {
-        for i in 0..layout.len() {
+        for i in layout.visible(band.y0, band.y1) {
             if layout.bottom(i) <= band.y0 || layout.top(i) >= band.y1 {
                 continue;
             }
             let slide = layout.row(i).slide;
-            let image = match slides.entry(slide) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => {
-                    let bitmap = pdf::render_slide(
-                        pdf_bytes,
-                        slide as usize - 1,
-                        layout.slide_w(),
-                        SLIDE_PX_PER_UNIT,
-                    )?;
-                    e.insert(to_surface(&bitmap)?)
-                }
-            };
+            if previous.as_ref().is_none_or(|(n, _)| *n != slide) {
+                let bitmap = pdf.render(slide as usize - 1, layout.slide_w(), SLIDE_PX_PER_UNIT)?;
+                previous = Some((slide, to_surface(&bitmap)?));
+            }
+            let image = &previous.as_ref().unwrap().1;
             let (x, y, w, h) = layout.slide_rect(i);
             draw_image(cr, image, (x, y, w, h))?;
         }
@@ -201,10 +195,38 @@ pub fn export_pdf(
     })
 }
 
-/// A pasted image of a free page, ready to export.
+/// A movable slide is rendered lazily. A pasted PNG may still be waiting for
+/// autosave, or it may already be on disk.
+pub enum FreeSource {
+    Png(Arc<Vec<u8>>),
+    File(PathBuf),
+    Pdf(Arc<pdf::Deck>),
+}
+
+impl FreeSource {
+    fn surface(&self, o: &Object) -> Result<cairo::ImageSurface, String> {
+        let png = |bytes: &[u8]| {
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(bytes))
+                .map_err(|e| format!("cannot read image {}: {e}", o.asset))
+        };
+        match self {
+            Self::Png(bytes) => png(bytes),
+            Self::File(path) => {
+                png(&std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", o.asset))?)
+            }
+            Self::Pdf(deck) => to_surface(&deck.render(
+                o.slide.unwrap_or(1) as usize - 1,
+                o.w,
+                SLIDE_PX_PER_UNIT,
+            )?),
+        }
+    }
+}
+
+/// An image or PDF object of a free page, ready to export.
 pub struct FreeImage {
     pub object: Object,
-    pub png: Vec<u8>,
+    pub source: FreeSource,
 }
 
 /// Write a free page to a PDF file: images, then ink, cut into A4 portrait
@@ -229,13 +251,8 @@ pub fn export_free_pdf(
         .fold(ink_bottom, f64::max)
         .max(1.0);
     let bands = plan_bands(total, &[], strokes, &boxes);
-    let surfaces = images
-        .iter()
-        .map(|i| {
-            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&i.png))
-                .map_err(|e| format!("cannot read image {}: {e}", i.object.asset))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    // Keep just the objects that span the next page break.
+    let mut carry = std::collections::HashMap::new();
     let printed;
     let strokes = if paper == Paper::WhiteForPrint {
         let keep: Vec<_> = images
@@ -248,10 +265,17 @@ pub fn export_free_pdf(
         strokes
     };
     write_pdf(&bands, strokes, dest, paper, |cr, band| {
-        for (image, surface) in images.iter().zip(&surfaces) {
+        for (index, image) in images.iter().enumerate() {
             let o = &image.object;
             if o.y + o.h > band.y0 && o.y < band.y1 {
-                draw_image(cr, surface, (o.x, o.y, o.w, o.h))?;
+                let surface = match carry.remove(&index) {
+                    Some(surface) => surface,
+                    None => image.source.surface(o)?,
+                };
+                draw_image(cr, &surface, (o.x, o.y, o.w, o.h))?;
+                if o.y + o.h > band.y1 {
+                    carry.insert(index, surface);
+                }
             }
         }
         Ok(())
@@ -286,8 +310,47 @@ pub fn render_ink_png(
     Ok(out)
 }
 
+/// A single slide and only its own margin ink for an explicit question.
+/// Scale the complete row to fit the model's input budget.
+pub fn row_png(
+    session: &crate::session::Session,
+    slide: u32,
+    strokes: &[InkStroke],
+) -> Result<Vec<u8>, String> {
+    let layout = &session.layout;
+    let i = (0..layout.len())
+        .find(|&i| layout.row(i).slide == slide)
+        .ok_or("Slide is no longer on this page")?;
+    let rect = layout.slide_rect(i);
+    let top = layout.top(i);
+    let width = (rect.0 + rect.2).max(rightmost_ink(strokes)) + 16.;
+    let bottom = strokes
+        .iter()
+        .flat_map(|s| s.points.iter().map(|p| p[1] + 16.))
+        .fold(layout.bottom(i), f64::max);
+    let height = bottom - top;
+    let scale = (2048. / width.max(height)).min(2.);
+    let slide = session.renderer.render(slide as usize - 1, rect.2, scale)?;
+    let surface = cairo::ImageSurface::create(
+        cairo::Format::Rgb24,
+        (width * scale).ceil() as i32,
+        (height * scale).ceil() as i32,
+    )
+    .map_err(|e| e.to_string())?;
+    let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
+    cr.set_source_rgb(1., 1., 1.);
+    cr.paint().map_err(|e| e.to_string())?;
+    cr.scale(scale, scale);
+    cr.translate(0., -top);
+    draw_image(&cr, &to_surface(&slide)?, rect)?;
+    draw_strokes(&cr, &ink_for_print(strokes, &[rect]))?;
+    let mut out = Vec::new();
+    surface.write_to_png(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 /// Paint `image` into the rectangle (x, y, w, h) of the current user space.
-fn draw_image(
+pub(crate) fn draw_image(
     cr: &cairo::Context,
     image: &cairo::ImageSurface,
     (x, y, w, h): (f64, f64, f64, f64),
@@ -346,7 +409,7 @@ fn write_pdf(
 }
 
 /// A slide bitmap as a cairo image (premultiplied ARGB in native byte order).
-fn to_surface(bitmap: &pdf::SlideBitmap) -> Result<cairo::ImageSurface, String> {
+pub(crate) fn to_surface(bitmap: &pdf::SlideBitmap) -> Result<cairo::ImageSurface, String> {
     let (w, h) = (bitmap.pixel_width as i32, bitmap.pixel_height as i32);
     let stride = cairo::Format::ARgb32
         .stride_for_width(bitmap.pixel_width)
@@ -384,6 +447,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, e)| RowSpec {
+                reserved: 0.,
                 slide: i as u32 + 1,
                 extra_height: *e,
             })
@@ -393,6 +457,8 @@ mod tests {
 
     fn line(from: (f64, f64), to: (f64, f64), width: f64) -> InkStroke {
         InkStroke {
+            text: None,
+            times: Vec::new(),
             tool: InkTool::Pen,
             colour: [0.0, 0.0, 0.0, 1.0],
             width,
@@ -576,6 +642,7 @@ mod tests {
     fn free_image(x: f64, y: f64, w: f64, h: f64) -> FreeImage {
         FreeImage {
             object: Object {
+                slide: None,
                 id: "o1".into(),
                 kind: crate::store::ObjectKind::Image,
                 asset: "assets/a.png".into(),
@@ -584,7 +651,7 @@ mod tests {
                 w,
                 h,
             },
-            png: red_png(w as i32, h as i32),
+            source: FreeSource::Png(Arc::new(red_png(w as i32, h as i32))),
         }
     }
 
@@ -660,7 +727,7 @@ mod tests {
     #[test]
     fn a_broken_image_is_an_error_not_a_blank_export() {
         let mut image = free_image(0.0, 0.0, 10.0, 10.0);
-        image.png = b"not a png".to_vec();
+        image.source = FreeSource::Png(Arc::new(b"not a png".to_vec()));
         let tmp = tempfile::tempdir().unwrap();
         assert!(export_free_pdf(&[image], &[], &tmp.path().join("x.pdf"), Paper::White).is_err());
     }

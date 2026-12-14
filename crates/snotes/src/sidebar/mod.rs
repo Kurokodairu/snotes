@@ -6,8 +6,12 @@
 //! `rows.rs` builds the list and its menus, `dialogs.rs` the prompts,
 //! `trash.rs` the trash view.
 
+mod conflicts;
 mod dialogs;
+mod lookup;
+mod monitor;
 mod rows;
+mod tabs;
 mod trash;
 
 use crate::canvas::Canvas;
@@ -18,6 +22,7 @@ use gtk4::{gio, glib, pango};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// How long a toast stays, in seconds.
 const TOAST_SECS: u32 = 8;
@@ -45,12 +50,15 @@ struct Inner {
     rows: RefCell<Vec<rows::RowKind>>,
     search: gtk4::SearchEntry,
     query: RefCell<String>,
-    /// Slide text and handwriting of every page, read when a search starts.
-    content: RefCell<Option<Rc<Vec<crate::search::PageText>>>>,
-    indexing: Cell<bool>,
+    lookup: lookup::Lookup,
+    watches: monitor::Watches,
+    recent: RefCell<Vec<PathBuf>>,
+    tabs: gtk4::Box,
+    conflicts: gtk4::MenuButton,
+    trash_button: gtk4::ToggleButton,
     trash_list: gtk4::ListBox,
     stack: gtk4::Stack,
-    snapshot: RefCell<Snapshot>,
+    snapshot: RefCell<Arc<Snapshot>>,
     trash: RefCell<Vec<TrashItem>>,
     /// Current notebook and the section new pages go into, as folder ids.
     selected: RefCell<(Option<String>, Option<String>)>,
@@ -113,7 +121,10 @@ fn clear(list: &gtk4::ListBox) {
 impl Sidebar {
     pub fn new(lib: Library, canvas: &Canvas, toasts: &adw::ToastOverlay) -> Self {
         let state_path = state::state_path();
-        let state = state::load(&state_path);
+        let mut state = state::load(&state_path);
+        if !state_path.exists() {
+            state.appearance = Appearance::Dark;
+        }
 
         let scrolled = |child: &gtk4::ListBox| {
             let s = gtk4::ScrolledWindow::new();
@@ -160,10 +171,14 @@ impl Sidebar {
 
         let top = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         top.add_css_class("snotes-sidebar-top");
-        top.append(&switcher);
+
         let search = gtk4::SearchEntry::new();
-        search.set_placeholder_text(Some("Search pages"));
+        search.set_placeholder_text(Some("Search notes                  Ctrl K"));
         top.append(&search);
+        let books = label("Notebooks");
+        books.add_css_class("nav-caption");
+        top.append(&books);
+        top.append(&switcher);
 
         let trash_button = gtk4::ToggleButton::new();
         trash_button.set_child(Some(
@@ -177,6 +192,10 @@ impl Sidebar {
         let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         foot.add_css_class("snotes-sidebar-foot");
         foot.append(&trash_button);
+        let conflicts = gtk4::MenuButton::new();
+        conflicts.add_css_class("flat");
+        conflicts.set_visible(false);
+        foot.append(&conflicts);
 
         let root = adw::ToolbarView::new();
         root.add_css_class("snotes-sidebar");
@@ -197,8 +216,12 @@ impl Sidebar {
             rows: RefCell::default(),
             search,
             query: RefCell::default(),
-            content: RefCell::default(),
-            indexing: Cell::new(false),
+            lookup: lookup::Lookup::default(),
+            watches: monitor::Watches::default(),
+            recent: RefCell::default(),
+            tabs: gtk4::Box::new(gtk4::Orientation::Horizontal, 3),
+            conflicts,
+            trash_button: trash_button.clone(),
             trash_list,
             stack,
             snapshot: RefCell::default(),
@@ -213,23 +236,14 @@ impl Sidebar {
         });
         let sidebar = Self { inner };
         sidebar.connect_canvas(canvas);
+        sidebar.watch_lifetime();
         let this = sidebar.clone();
         trash_button.connect_toggled(move |b| {
             this.inner
                 .stack
                 .set_visible_child_name(if b.is_active() { "trash" } else { "nav" });
         });
-        let this = sidebar.clone();
-        sidebar.inner.search.connect_search_changed(move |e| {
-            let was_empty = this.inner.query.borrow().trim().is_empty();
-            *this.inner.query.borrow_mut() = e.text().to_string();
-            // A new search reads the pages again: transcripts change in the
-            // background and pages come and go.
-            if was_empty && !e.text().trim().is_empty() {
-                this.index_content();
-            }
-            this.rebuild_list();
-        });
+        sidebar.connect_search();
         let this = sidebar.clone();
         sidebar
             .inner
@@ -340,14 +354,21 @@ impl Sidebar {
             let result = gio::spawn_blocking(move || {
                 let _ = lib.ensure_metadata();
                 let _ = lib.ensure_stignore();
-                (lib.scan(), lib.list_trash(), lib.find_conflicts().len())
+                (lib.scan(), lib.list_trash(), lib.sync_paths())
             })
             .await;
-            if let Ok((snapshot, trash, conflicts)) = result {
-                *this.inner.snapshot.borrow_mut() = snapshot;
+            if let Ok((snapshot, trash, (conflicts, dirs))) = result {
+                this.watch_folders(dirs);
+                *this.inner.snapshot.borrow_mut() = Arc::new(snapshot);
                 *this.inner.trash.borrow_mut() = trash;
+                this.invalidate_search();
                 this.rebuild();
-                if conflicts > 0 {
+                if !conflicts.is_empty() {
+                    let conflicts = {
+                        let count = conflicts.len();
+                        this.show_conflicts(conflicts);
+                        count
+                    };
                     this.show_toast(
                         &format!("{conflicts} Syncthing conflict file(s) in the library"),
                         None,
@@ -453,6 +474,20 @@ impl Sidebar {
     /// A page was opened (or created): remember it and show its notebook.
     fn page_opened(&self, path: &Path) {
         *self.inner.open.borrow_mut() = Some(path.to_path_buf());
+        {
+            let mut recent = self.inner.recent.borrow_mut();
+            recent.retain(|p| p != path);
+            recent.insert(0, path.to_owned());
+            recent.truncate(6);
+        }
+        if let Some(scroll) = self
+            .inner
+            .tabs
+            .ancestor(gtk4::ScrolledWindow::static_type())
+            .and_downcast::<gtk4::ScrolledWindow>()
+        {
+            scroll.hadjustment().set_value(0.);
+        }
         self.inner.state.borrow_mut().last_page = Some(path.to_path_buf());
         // …/<notebook>/<section>/<page>
         let place = path
@@ -511,43 +546,25 @@ impl Sidebar {
         let this = self.clone();
         let lib = self.inner.lib.clone();
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || (lib.scan(), lib.list_trash())).await;
+            let result =
+                gio::spawn_blocking(move || (lib.scan(), lib.list_trash(), lib.sync_paths())).await;
             this.inner.scanning.set(false);
-            if let Ok((snapshot, trash)) = result {
+            if let Ok((snapshot, trash, (conflicts, dirs))) = result {
+                this.watch_folders(dirs);
+                this.show_conflicts(conflicts);
                 // Rebuilding destroys open row menus (the window regaining
                 // focus rescans), so only do it when something changed.
-                let same = *this.inner.snapshot.borrow() == snapshot
+                let same = **this.inner.snapshot.borrow() == snapshot
                     && *this.inner.trash.borrow() == trash;
                 if !same {
-                    *this.inner.snapshot.borrow_mut() = snapshot;
+                    *this.inner.snapshot.borrow_mut() = Arc::new(snapshot);
                     *this.inner.trash.borrow_mut() = trash;
+                    this.invalidate_search();
                     this.rebuild();
                 }
             }
             if this.inner.scan_again.replace(false) {
                 this.refresh();
-            }
-        });
-    }
-
-    /// Read the slide text and transcripts of every page on a worker, then
-    /// show the current search again with them.
-    fn index_content(&self) {
-        if self.inner.indexing.replace(true) {
-            return;
-        }
-        let this = self.clone();
-        let snapshot = self.inner.snapshot.borrow().clone();
-        let root = self.inner.lib.root().to_path_buf();
-        glib::spawn_future_local(async move {
-            let result =
-                gio::spawn_blocking(move || crate::search::build_index(&snapshot, &root)).await;
-            this.inner.indexing.set(false);
-            if let Ok(index) = result {
-                *this.inner.content.borrow_mut() = Some(Rc::new(index));
-                if !this.inner.query.borrow().trim().is_empty() {
-                    this.rebuild_list();
-                }
             }
         });
     }
@@ -590,6 +607,7 @@ impl Sidebar {
             notebook.map(|n| n.id.clone()),
             section.map(|s| s.id.clone()),
         );
+        self.refresh_tabs();
         self.rebuild_switcher(&snapshot);
         self.rebuild_list();
         self.rebuild_trash();
@@ -615,7 +633,9 @@ impl Sidebar {
         let was_open = self.inner.canvas.page_path().as_deref() == Some(page);
         if was_open {
             // Saved first, then reopened at its new place.
-            self.inner.canvas.save_blocking();
+            if !self.inner.canvas.save_blocking() {
+                return;
+            }
         }
         let (this, page, to) = (self.clone(), page.to_path_buf(), to_section.to_path_buf());
         let lib = self.inner.lib.clone();
@@ -638,7 +658,9 @@ impl Sidebar {
     fn delete(&self, path: &Path) {
         if let Some(open) = self.inner.canvas.page_path() {
             if open.starts_with(path) {
-                self.inner.canvas.close_page();
+                if !self.inner.canvas.close_page() {
+                    return;
+                }
                 *self.inner.open.borrow_mut() = None;
             }
         }
@@ -777,6 +799,10 @@ mod screenshot {
         };
         parts.sidebar.start(Some(first));
         spin(4000);
+        if std::env::var_os("SNOTES_SHOT_PANEL").is_some() {
+            parts.notes.set_show_sidebar(true);
+            spin(850);
+        }
         if let Ok(query) = std::env::var("SNOTES_SHOT_QUERY") {
             let block = crate::transcript::TranscriptBlock {
                 key: crate::transcript::BlockKey::Free(1),

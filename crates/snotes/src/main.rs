@@ -1,11 +1,15 @@
 // Without the gui feature the pen/draw half of the adapter has no caller.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
+mod chat;
 mod engine;
 mod export;
 mod free;
+mod index;
 mod layout;
 mod library;
+mod markdown;
+mod obsidian;
 mod pen_stats;
 #[cfg(test)]
 mod pipeline_tests;
@@ -16,11 +20,14 @@ mod state;
 mod store;
 mod transcribe;
 mod transcript;
+mod typed;
 
 #[cfg(feature = "gui")]
 mod canvas;
 #[cfg(feature = "gui")]
 mod icons;
+#[cfg(feature = "gui")]
+mod panel;
 #[cfg(feature = "gui")]
 mod selection_bar;
 #[cfg(feature = "gui")]
@@ -61,7 +68,6 @@ pub fn load_style() {
 /// `snotes transcribe <model> <row.png> [slide text]`: the Phase 0 OpenRouter
 /// test without a window. Prints the transcript, or the error to stderr.
 fn transcribe_cli(args: &[String]) -> i32 {
-    use transcribe::Transcriber;
     let [model, png, rest @ ..] = args else {
         eprintln!("usage: snotes transcribe <model> <row.png> [slide text]");
         return 2;
@@ -74,7 +80,7 @@ fn transcribe_cli(args: &[String]) -> i32 {
         }
     };
     let slide = rest.first().map(String::as_str);
-    let t = transcribe::OpenRouter::from_env(transcribe::Curl, model);
+    let t = transcribe::configured(model);
     match t.transcribe(&bytes, slide) {
         Ok(text) => {
             println!("{text}");
@@ -96,21 +102,22 @@ fn transcribe_page_cli(args: &[String]) -> i32 {
     };
     let model = transcript::model();
     eprintln!("model: {model}");
-    if !transcribe::key_is_set() {
-        eprintln!(
-            "note: {} is not set; only unchanged blocks can be kept",
-            transcribe::KEY_VAR
-        );
+    if let Some(error) = transcribe::configuration_error() {
+        eprintln!("Cannot transcribe changed blocks. {error}");
     }
-    let t = transcribe::OpenRouter::from_env(transcribe::Curl, &model);
-    let result = transcript::run_page(std::path::Path::new(dir), &t, &mut |block, outcome| {
-        let what = match outcome {
-            transcript::Outcome::Reused => "unchanged, kept".to_string(),
-            transcript::Outcome::Sent => "transcribed".to_string(),
-            transcript::Outcome::Failed(e) => format!("failed: {e}"),
-        };
-        eprintln!("{}: {what}", block.key.heading());
-    });
+    let t = transcribe::configured(&model);
+    let result = transcript::run_page(
+        std::path::Path::new(dir),
+        t.as_ref(),
+        &mut |block, outcome| {
+            let what = match outcome {
+                transcript::Outcome::Reused => "unchanged, kept".to_string(),
+                transcript::Outcome::Sent => "transcribed".to_string(),
+                transcript::Outcome::Failed(e) => format!("failed: {e}"),
+            };
+            eprintln!("{}: {what}", block.key.heading());
+        },
+    );
     match result {
         Ok(r) => {
             eprintln!(
@@ -130,11 +137,31 @@ fn transcribe_page_cli(args: &[String]) -> i32 {
     }
 }
 
+/// `snotes export-md <page folder> <vault folder>`: write the page's note
+/// into the Obsidian vault (under `SnoteS/`) and print its path.
+fn export_md_cli(args: &[String]) -> i32 {
+    let [page, vault] = args else {
+        eprintln!("usage: snotes export-md <page folder> <vault folder>");
+        return 2;
+    };
+    match obsidian::export_page(std::path::Path::new(page), std::path::Path::new(vault)) {
+        Ok(path) => {
+            println!("{}", path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 /// Runs a command-line subcommand, or returns `None` to start normally.
 fn subcommand(args: &[String]) -> Option<i32> {
     match args.first().map(String::as_str) {
         Some("transcribe") => Some(transcribe_cli(&args[1..])),
         Some("transcribe-page") => Some(transcribe_page_cli(&args[1..])),
+        Some("export-md") => Some(export_md_cli(&args[1..])),
         _ => None,
     }
 }

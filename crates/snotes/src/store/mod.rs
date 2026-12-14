@@ -4,13 +4,16 @@
 // Nothing opens pages yet; the canvas switches over in a later step.
 #![allow(dead_code)]
 
+pub mod conflict;
 pub(crate) mod fsio;
 mod ink;
 mod nav;
 mod page;
 
+/// Atomic writes for files outside a page (the Obsidian export).
+pub use fsio::write_bytes_atomic;
 #[allow(unused_imports)]
-pub use ink::{InkFile, Stroke, StrokeTool};
+pub use ink::{InkFile, Stroke, StrokeTool, TextBox};
 #[allow(unused_imports)]
 pub use nav::{
     clean_name, is_valid_id, ItemKind, LibraryFile, NotebookFile, SectionFile, TrashNote, NAME_MAX,
@@ -24,7 +27,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Current schema of every JSON file. Bump with a migration and a test.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -212,9 +215,11 @@ fn read_versioned<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Stor
 ///
 /// 1 to 2: `notebook.json` gained the optional `colour`. No file needs
 /// rewriting; only the number changes.
+/// 2 to 3: optional plain text boxes, section colours and deck layout.
+/// Serde defaults preserve legacy pages without rewriting them.
 fn migrate(value: &mut serde_json::Value, from: u32) -> Result<(), StoreError> {
     match from {
-        1 | SCHEMA => {
+        1 | 2 | SCHEMA => {
             value["schema"] = SCHEMA.into();
             Ok(())
         }
@@ -246,6 +251,7 @@ mod tests {
 
     fn deck(pages: u32) -> PageFile {
         PageFile::new_deck(DeckRef {
+            mode: Default::default(),
             file: "slides.pdf".into(),
             sha256: "abc123".into(),
             pages,
@@ -255,6 +261,7 @@ mod tests {
 
     fn stroke(x: f64) -> Stroke {
         Stroke {
+            text: None,
             tool: StrokeTool::Pen,
             colour: [0.0, 0.0, 0.0, 1.0],
             width: 2.0,
@@ -310,6 +317,7 @@ mod tests {
         let mut page = PageFile::new_free();
         if let PageBody::Free { objects } = &mut page.body {
             objects.push(Object {
+                slide: None,
                 id: "o1".into(),
                 kind: ObjectKind::Image,
                 asset: "assets/ab12.png".into(),
@@ -476,6 +484,7 @@ mod tests {
         let mut page = PageFile::new_free();
         if let PageBody::Free { objects } = &mut page.body {
             objects.push(Object {
+                slide: None,
                 id: "o1".into(),
                 kind: ObjectKind::Image,
                 asset: "assets/a.png".into(),

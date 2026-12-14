@@ -161,6 +161,9 @@ pub struct InkEngine {
     stroke_in_bounds: bool,
     /// A stroke is currently down.
     stroking: bool,
+    contact: Option<Instant>,
+    sample_times: Vec<f64>,
+    timings: slotmap::SecondaryMap<rnote_engine::store::StrokeKey, Vec<f64>>,
     /// The live stroke has been snapped to a line (the shaper tool is active).
     snapped: bool,
     /// The current stroke is ink (not an eraser stroke).
@@ -207,6 +210,9 @@ impl InkEngine {
             style: None,
             stroke_in_bounds: false,
             stroking: false,
+            contact: None,
+            sample_times: Vec::new(),
+            timings: slotmap::SecondaryMap::new(),
             snapped: false,
             stroke_is_ink: false,
             last_down: None,
@@ -540,6 +546,8 @@ impl InkEngine {
         let mut update = Update::default();
         if !self.stroking {
             self.stroking = true;
+            self.contact = Some(now);
+            self.sample_times.clear();
             self.stroke_tool = tool;
             self.snap.reset();
             self.stroke_in_bounds = self.brush_accepts(sample);
@@ -570,6 +578,13 @@ impl InkEngine {
         if !self.stroke_in_bounds || self.selection_let_go() {
             // Started outside the page: nothing is drawn, nothing snaps.
             return update;
+        }
+        if snappable {
+            let elapsed = now
+                .saturating_duration_since(self.contact.unwrap_or(now))
+                .as_millis() as f64;
+            self.sample_times
+                .push(elapsed.max(self.sample_times.last().copied().unwrap_or(0.)));
         }
         update.merge(self.send(PenEventKind::Down, sample, tool, now));
         if snappable && !self.snapped {
@@ -647,6 +662,7 @@ impl InkEngine {
         }
         if self.stroking && self.stroke_is_ink && self.stroke_in_bounds {
             self.stroke_end = self.last_down;
+            self.finish_timing();
         }
         self.stroking = false;
         self.snap.reset();

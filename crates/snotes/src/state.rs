@@ -196,6 +196,42 @@ pub fn save(path: &Path, state: &UiState) -> Result<(), String> {
     save_json(path, state).map_err(|e| e.to_string())
 }
 
+/// Per-machine export settings, in `export.json` beside `state.json`. Kept
+/// out of [`UiState`] because the sidebar owns that file and writes its whole
+/// copy back on every change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportSettings {
+    #[serde(default = "schema")]
+    pub schema: u32,
+    /// The Obsidian vault the Markdown export writes into (under `SnoteS/`).
+    pub obsidian_vault: Option<PathBuf>,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            schema: SCHEMA,
+            obsidian_vault: None,
+        }
+    }
+}
+
+/// `export.json` next to [`state_path`].
+pub fn export_settings_path() -> PathBuf {
+    state_path().with_file_name("export.json")
+}
+
+/// The saved export settings, or the defaults if there are none or they
+/// cannot be read.
+pub fn load_export_settings(path: &Path) -> ExportSettings {
+    load_json(path).unwrap_or_default()
+}
+
+pub fn save_export_settings(path: &Path, settings: &ExportSettings) -> Result<(), String> {
+    save_json(path, settings).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +359,35 @@ mod tests {
         assert_eq!(fixed[0], one[0]);
         assert_eq!(fixed[1..], defaults[1..]);
         assert_eq!(fixed_presets(&[defaults[3]; 7])[0], defaults[3]);
+    }
+
+    #[test]
+    fn export_settings_round_trip_and_old_or_missing_files_have_no_vault() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("snotes/export.json");
+        assert_eq!(load_export_settings(&path), ExportSettings::default());
+        assert_eq!(load_export_settings(&path).obsidian_vault, None);
+        // A file written before the vault setting existed, or by a newer
+        // version with more fields.
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"schema": 2}"#).unwrap();
+        assert_eq!(load_export_settings(&path).obsidian_vault, None);
+        fs::write(
+            &path,
+            r#"{"schema": 2, "later": true, "obsidian_vault": "/v"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_export_settings(&path).obsidian_vault,
+            Some(PathBuf::from("/v"))
+        );
+        let settings = ExportSettings {
+            obsidian_vault: Some("/home/x/Obsidian/Studier".into()),
+            ..ExportSettings::default()
+        };
+        save_export_settings(&path, &settings).unwrap();
+        assert_eq!(load_export_settings(&path), settings);
+        assert!(export_settings_path().ends_with("snotes/export.json"));
     }
 
     #[test]

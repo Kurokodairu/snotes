@@ -5,15 +5,15 @@
 // Not called from the page session yet.
 #![allow(dead_code)]
 
-use super::{InkEngine, Update};
+use super::{InkEngine, Rgba, Update};
 use nalgebra as na;
 use rnote_compose::penpath::Element;
-use rnote_compose::shapes::{Line, Shape};
+use rnote_compose::shapes::{Line, Shape, Shapeable};
 use rnote_compose::style::smooth::SmoothOptions;
 use rnote_compose::{Color, PenPath, Style};
 use rnote_engine::store::chrono_comp::StrokeLayer;
 use rnote_engine::store::StrokeKey;
-use rnote_engine::strokes::{BrushStroke, ShapeStroke, Stroke};
+use rnote_engine::strokes::{BrushStroke, ShapeStroke, Stroke, TextStroke};
 use rnote_engine::Drawable;
 use serde_json::json;
 use slotmap::{SecondaryMap, SlotMap};
@@ -50,11 +50,27 @@ pub enum InkTool {
 /// One stroke in page coordinates. Points are `[x, y, pressure]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InkStroke {
+    pub text: Option<crate::store::TextBox>,
     pub tool: InkTool,
     /// RGBA, 0.0..=1.0.
     pub colour: [f32; 4],
     pub width: f64,
     pub points: Vec<[f64; 3]>,
+    /// Milliseconds from contact. Empty for synthetic or legacy strokes.
+    pub times: Vec<f64>,
+}
+
+pub(super) fn supported(stroke: &Stroke) -> bool {
+    match stroke {
+        Stroke::TextStroke(t) => {
+            !t.text.trim().is_empty() && t.text_style.ranged_text_attributes.is_empty()
+        }
+        Stroke::BrushStroke(b) => smooth_parts(&b.style).is_some(),
+        Stroke::ShapeStroke(s) => {
+            smooth_parts(&s.style).is_some_and(|(_, w)| shape_points(&s.shape, w).is_some())
+        }
+        _ => false,
+    }
 }
 
 fn smooth_parts(style: &Style) -> Option<([f32; 4], f64)> {
@@ -110,6 +126,20 @@ fn shape_points(shape: &Shape, width: f64) -> Option<Vec<[f64; 3]>> {
 
 /// The rnote stroke for a plain point list: a brush stroke in the smooth style.
 fn to_rnote(s: &InkStroke) -> Option<Stroke> {
+    if let Some(text) = &s.text {
+        let p = s.points.first()?;
+        let mut t = TextStroke::default();
+        t.text.clone_from(&text.content);
+        t.text_style.font_family = "sans-serif".into();
+        t.text_style.font_size = text.size;
+        t.text_style.color = Rgba(s.colour[0], s.colour[1], s.colour[2], s.colour[3]).into();
+        t.text_style.set_max_width(text.wrap);
+        let [a, b, c, d] = text.transform;
+        t.transform.affine = na::Affine2::from_matrix_unchecked(na::Matrix3::new(
+            a, b, p[0], c, d, p[1], 0., 0., 1.,
+        ));
+        return Some(Stroke::TextStroke(t));
+    }
     let elements = s
         .points
         .iter()
@@ -149,7 +179,43 @@ pub fn draw_strokes(cr: &cairo::Context, strokes: &[InkStroke]) -> Result<(), St
 /// Width of one grid cell, in document units.
 const GRID_CELL: f64 = 25.0;
 
+// Rnote can add or remove points during smoothing. Preserve exact sample
+// times on unmodified paths, interpolating only when the point counts differ.
+fn sample_times(raw: &[f64], count: usize) -> Vec<f64> {
+    if raw.is_empty() || count < 2 || raw.last() == Some(&0.) {
+        return Vec::new();
+    }
+    if raw.len() == count {
+        return raw.to_vec();
+    }
+    (0..count)
+        .map(|i| {
+            let pos = (i * (raw.len() - 1)) as f64 / (count - 1) as f64;
+            let lo = pos.floor() as usize;
+            raw[lo] + (raw[pos.ceil() as usize] - raw[lo]) * pos.fract()
+        })
+        .collect()
+}
+
 impl InkEngine {
+    /// Attach timing to Rnote's stable stroke key, so moves, row shifts
+    /// and undo/redo keep timing without maintaining another history.
+    pub(super) fn finish_timing(&mut self) {
+        if self.sample_times.len() < 2 || self.sample_times.last() == Some(&0.) {
+            return;
+        }
+        let snap = self.inner.take_snapshot();
+        let newest = snap
+            .stroke_components
+            .keys()
+            .filter(|&k| !is_anchor(&snap.stroke_components[k]))
+            .max_by_key(|&k| snap.chrono_components.get(k).map(|v| **v));
+        if let Some(key) = newest {
+            self.timings
+                .insert(key, std::mem::take(&mut self.sample_times));
+        }
+    }
+
     /// A grid drag just ended: swap the rectangle the shaper committed for the
     /// grid's lines, as one history step. The rectangle's step is undone first,
     /// so recording the lines drops it from the redo list and nothing of it is
@@ -205,7 +271,7 @@ impl InkEngine {
     }
 
     /// All strokes in drawing order, plus how many could not be converted
-    /// (text, images, shapes other than line, rectangle and ellipse).
+    /// (embedded images and unsupported shapes).
     pub fn export_strokes(&self) -> (Vec<InkStroke>, usize) {
         let snap = self.inner.take_snapshot();
         let mut keys: Vec<StrokeKey> = snap.stroke_components.keys().collect();
@@ -221,6 +287,34 @@ impl InkEngine {
                 .get(key)
                 .is_some_and(|c| c.layer == StrokeLayer::Highlighter);
             let converted = match &*snap.stroke_components[key] {
+                Stroke::TextStroke(t) => {
+                    let m = t.transform.affine.matrix();
+                    let bounds = t.bounds();
+                    let color = t.text_style.color;
+                    out.push(InkStroke {
+                        text: Some(crate::store::TextBox {
+                            content: t.text.clone(),
+                            size: t.text_style.font_size,
+                            wrap: t.text_style.max_width(),
+                            transform: [m[(0, 0)], m[(0, 1)], m[(1, 0)], m[(1, 1)]],
+                        }),
+                        times: Vec::new(),
+                        tool: InkTool::Pen,
+                        colour: [
+                            color.r as f32,
+                            color.g as f32,
+                            color.b as f32,
+                            color.a as f32,
+                        ],
+                        width: 1.,
+                        points: vec![
+                            [m[(0, 2)].max(0.), m[(1, 2)], 1.],
+                            [bounds.maxs.x.max(0.), bounds.maxs.y, 1.],
+                            [bounds.mins.x.max(0.), bounds.mins.y, 1.],
+                        ],
+                    });
+                    continue;
+                }
                 Stroke::BrushStroke(b) => smooth_parts(&b.style).map(|(colour, width)| {
                     let points = b
                         .path
@@ -238,6 +332,12 @@ impl InkEngine {
             };
             match converted {
                 Some((colour, width, points)) => out.push(InkStroke {
+                    text: None,
+                    times: self
+                        .timings
+                        .get(key)
+                        .map(|t| sample_times(t, points.len()))
+                        .unwrap_or_default(),
                     tool: if highlighter {
                         InkTool::Highlighter
                     } else {
@@ -295,7 +395,10 @@ impl InkEngine {
         let mut snap = self.inner.take_snapshot();
         let mut comps: SlotMap<StrokeKey, Arc<Stroke>> = SlotMap::with_key();
         let mut chrono = SecondaryMap::new();
+        self.timings.clear();
         let anchors = boundaries.iter().map(|y| InkStroke {
+            text: None,
+            times: Vec::new(),
             tool: InkTool::Pen,
             colour: [0.0; 4],
             width: 0.01,
@@ -306,6 +409,9 @@ impl InkEngine {
                 continue;
             };
             let key = comps.insert(Arc::new(stroke));
+            if !s.times.is_empty() {
+                self.timings.insert(key, s.times);
+            }
             let layer = match s.tool {
                 InkTool::Pen => json!({ "user_layer": 0 }),
                 InkTool::Highlighter => json!("highlighter"),
@@ -357,6 +463,8 @@ mod tests {
 
     fn sample_stroke(tool: InkTool) -> InkStroke {
         InkStroke {
+            text: None,
+            times: Vec::new(),
             tool,
             colour: [0.0, 0.5, 1.0, 1.0],
             width: 3.0,
@@ -366,6 +474,36 @@ mod tests {
                 [180.0, 125.0, 0.9],
             ],
         }
+    }
+
+    #[test]
+    fn captured_times_follow_the_stroke_through_undo_and_reload() {
+        let mut e = active();
+        let t = Instant::now();
+        let point = |i: f64| PenSample {
+            x: 130. + i * 5.,
+            y: 160.,
+            pressure: 0.6,
+        };
+        e.pen_proximity(point(0.), PenTool::Pen, t);
+        for i in 0..=20 {
+            e.pen_down(
+                point(i as f64),
+                PenTool::Pen,
+                t + Duration::from_millis(i * 4),
+            );
+        }
+        e.pen_up(point(20.), PenTool::Pen, t + Duration::from_millis(83));
+        let strokes = e.export_strokes().0;
+        let s = &strokes[0];
+        assert_eq!(s.times.len(), s.points.len());
+        assert_eq!(s.times.first(), Some(&0.));
+        assert_eq!(s.times.last(), Some(&80.));
+        assert!(s.times.is_sorted());
+        e.undo(t + Duration::from_secs(1));
+        e.redo(t + Duration::from_secs(2));
+        assert_eq!(e.export_strokes().0[0].times, s.times);
+        assert_eq!(page(&strokes)[0].times, s.times);
     }
 
     #[test]
@@ -565,6 +703,8 @@ mod tests {
     fn the_partial_eraser_splits_ink_and_leaves_the_anchors_whole() {
         let mut e = with_eraser(EraserMode::Partial);
         let line = InkStroke {
+            text: None,
+            times: Vec::new(),
             tool: InkTool::Pen,
             colour: [0.0, 0.0, 0.0, 1.0],
             width: 2.0,

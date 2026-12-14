@@ -6,6 +6,7 @@ use crate::canvas::Canvas;
 use crate::engine::{Rgba, ShapeKind, Tool};
 use crate::export::Paper;
 use crate::icons::{self, Icon};
+use crate::layout::DeckMode;
 use crate::state::{
     self, Appearance, EraserMode, InkSettings, PaperPattern, PenPreset, PenPressure, SideButton,
 };
@@ -36,6 +37,7 @@ pub struct Header {
     pub shapes: gtk4::MenuButton,
     /// The pen's custom colour, if one was chosen.
     pub custom_colour: Rc<dyn Fn() -> Option<Rgba>>,
+    pub preset: Rc<dyn Fn(usize)>,
     compact: Rc<dyn Fn(bool)>,
     dark: Rc<dyn Fn(bool)>,
 }
@@ -161,6 +163,10 @@ pub fn build(canvas: &Canvas, dark: bool, initial: Initial, changes: Changes) ->
         custom_colour: Rc::new({
             let pens = pens.clone();
             move || pens.custom.get()
+        }),
+        preset: Rc::new({
+            let pens = pens.clone();
+            move |i| pens.apply_preset(i)
         }),
         compact: Rc::new({
             let pens = pens.clone();
@@ -970,7 +976,7 @@ fn menu(
             canvas,
             #[weak]
             bar,
-            move || choose(&bar, false, canvas.clone())
+            move || choose_pdf(&bar, canvas.clone())
         )),
     );
     add(
@@ -996,9 +1002,27 @@ fn menu(
             canvas,
             #[weak]
             bar,
-            move || choose(&bar, true, canvas.clone())
+            move || choose(&bar, None, canvas.clone())
         )),
     );
+
+    let alternative = gio::SimpleAction::new("import-as", Some(glib::VariantTy::STRING));
+    alternative.connect_activate(glib::clone!(
+        #[weak]
+        canvas,
+        #[weak]
+        bar,
+        move |_, how| {
+            let mode = match how.and_then(|v| v.str()) {
+                Some("below") => DeckMode::Below,
+                Some("annotate") => DeckMode::Annotate,
+                Some("canvas") => DeckMode::Canvas,
+                _ => DeckMode::Right,
+            };
+            choose(&bar, Some(mode), canvas.clone());
+        }
+    ));
+    actions.add_action(&alternative);
 
     let export = gio::SimpleAction::new("export", Some(glib::VariantTy::STRING));
     export.connect_activate(glib::clone!(
@@ -1084,11 +1108,32 @@ fn menu(
     let model = gio::Menu::new();
     let new = gio::Menu::new();
     new.append(Some("Import PDF…"), Some("bar.import"));
+    let modes = gio::Menu::new();
+    modes.append(Some("Writing space on right…"), Some("bar.import"));
+    modes.append(Some("Writing space below…"), Some("bar.import-as::below"));
+    modes.append(Some("Annotate in place…"), Some("bar.import-as::annotate"));
+    modes.append(
+        Some("Movable slides on canvas…"),
+        Some("bar.import-as::canvas"),
+    );
+    new.append_submenu(Some("Other PDF layouts"), &modes);
     new.append(Some("New exercise page"), Some("bar.exercise"));
     new.append(Some("Paste"), Some("bar.paste"));
     model.append_section(None, &new);
     let export_section = gio::Menu::new();
     model.append_section(None, &export_section);
+    // Handled by the "obsidian" actions the window adds (window.rs).
+    let obsidian = gio::Menu::new();
+    obsidian.append(Some("Export to Obsidian…"), Some("obsidian.page"));
+    obsidian.append(
+        Some("Export notebook to Obsidian"),
+        Some("obsidian.notebook"),
+    );
+    obsidian.append(
+        Some("Choose Obsidian vault folder…"),
+        Some("obsidian.choose"),
+    );
+    model.append_section(None, &obsidian);
     let open = gio::Menu::new();
     open.append(Some("Open page folder…"), Some("bar.open-folder"));
     model.append_section(None, &open);
@@ -1244,22 +1289,29 @@ fn ink_menu() -> gio::Menu {
 
 /// Ask for a PDF to import (used by the sidebar's New page menu).
 pub fn choose_pdf(button: &impl IsA<gtk4::Widget>, canvas: Canvas) {
-    choose(button, false, canvas);
+    choose(button, Some(DeckMode::Right), canvas);
 }
 
 /// Ask for a PDF to import, or a page folder to open.
-fn choose(button: &impl IsA<gtk4::Widget>, open_folder: bool, canvas: Canvas) {
+fn choose(button: &impl IsA<gtk4::Widget>, mode: Option<DeckMode>, canvas: Canvas) {
     let dialog = gtk4::FileDialog::new();
     let window = button.root().and_downcast::<gtk4::Window>();
-    if open_folder {
+    let Some(mode) = mode else {
         dialog.set_title("Open a page folder");
         dialog.select_folder(window.as_ref(), gio::Cancellable::NONE, move |result| {
             if let Some(path) = result.ok().and_then(|f| f.path()) {
                 canvas.open_page(path);
             }
         });
-    } else {
-        dialog.set_title("Import a lecture PDF");
+        return;
+    };
+    {
+        dialog.set_title(match mode {
+            DeckMode::Right => "Import a lecture PDF",
+            DeckMode::Below => "Import with writing space below each slide",
+            DeckMode::Annotate => "Import for full-width annotation",
+            DeckMode::Canvas => "Import as movable slides",
+        });
         let filter = gtk4::FileFilter::new();
         filter.add_mime_type("application/pdf");
         filter.set_name(Some("PDF"));
@@ -1268,7 +1320,7 @@ fn choose(button: &impl IsA<gtk4::Widget>, open_folder: bool, canvas: Canvas) {
         dialog.set_filters(Some(&filters));
         dialog.open(window.as_ref(), gio::Cancellable::NONE, move |result| {
             if let Some(path) = result.ok().and_then(|f| f.path()) {
-                canvas.import_pdf(path);
+                canvas.import_as(path, mode);
             }
         });
     }

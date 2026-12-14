@@ -29,6 +29,9 @@ pub struct NotebookFile {
 pub struct SectionFile {
     pub schema: u32,
     pub name: String,
+    /// Optional index in the notebook palette. Missing on schema 1 and 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<u8>,
     /// Page folder ids in the user's order (advisory).
     #[serde(default)]
     pub pages: Vec<String>,
@@ -126,6 +129,7 @@ impl SectionFile {
         Ok(Self {
             schema: SCHEMA,
             name: clean_name(name)?,
+            colour: None,
             pages: Vec::new(),
         })
     }
@@ -241,6 +245,20 @@ mod tests {
         let s = SectionFile::load(&p).unwrap();
         assert_eq!(s.name, "Lectures");
         assert_eq!(s.pages, ["2026-10-12-phasors", "2026-10-14-waves"]);
+    }
+
+    #[test]
+    fn older_sections_keep_their_order_and_gain_automatic_colour() {
+        for version in [1, 2] {
+            let (_t, p) = file(&SECTION_V1.replacen(": 1", &format!(": {version}"), 1));
+            let mut section = SectionFile::load(&p).unwrap();
+            assert_eq!(section.schema, SCHEMA);
+            assert_eq!(section.colour, None);
+            section.colour = Some(4);
+            section.save(&p).unwrap();
+            assert_eq!(SectionFile::load(&p).unwrap(), section);
+            assert_eq!(section.pages, ["2026-10-12-phasors", "2026-10-14-waves"]);
+        }
     }
 
     #[test]

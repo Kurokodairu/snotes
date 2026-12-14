@@ -171,3 +171,70 @@ button.nb-swatch.selected {
   box-shadow: 0 1px 5px alpha(black, 0.22), 0 0 0 1px alpha(currentColor, 0.10);
 }
 .snotes-selbar button { min-width: 40px; min-height: 40px; }
+
+/* Workspace surfaces. Keep the canvas and the exported paper in sync. */
+.snotes { font-size: 0.92rem; }
+.snotes .paper-frame {
+  border: 1px solid alpha(currentColor,0.18);
+  border-radius: 11px;
+  margin: 0 9px 9px 0;
+}
+.snotes .snotes-sidebar-top { padding: 12px 10px 0 10px; }
+.snotes .snotes-sidebar-foot { border-top: 1px solid alpha(currentColor,0.16); }
+.snotes .nav-caption { font-size: 0.9em; opacity: 0.72; margin: 6px 0 0 6px; }
+.snotes .snotes-nav { padding: 0 8px 8px; }
+.snotes .snotes-nav row { min-height: 32px; border-radius: 7px; padding: 0 3px 0 6px; }
+.snotes .snotes-nav row.page-row { padding: 2px 2px 2px 18px; min-height: 36px; }
+.snotes .snotes-nav row.section-row { margin-top: 5px; }
+.snotes .snotes-nav row.section-row .section-name { font-weight: 500; }
+.snotes .snotes-nav row.new-page-row { padding-left: 13px; }
+.snotes .snotes-nav row.new-section-row { margin-top: 4px; }
+.snotes .nb-dot { min-width: 10px; min-height: 10px; border-radius: 3px; }
+.snotes .nb-switcher > button { padding: 2px 6px; border-radius: 7px; }
+.snotes .snotes-sidebar searchentry { min-height: 32px; border-radius: 7px; }
+.snotes .page-icon { color: @accent_color; -gtk-icon-size: 14px; }
+.snotes .snotes-header { box-shadow: none; border: none; }
+.snotes .tab-strip { padding: 0 10px 0 7px; }
+.snotes .tab-strip button { min-height: 32px; min-width: 32px; padding: 0 6px; font-weight: normal; }
+.snotes .tab-strip .close-tab { min-width: 23px; min-height: 24px; padding: 0; opacity: 0.65; -gtk-icon-size: 12px; }
+.snotes .page-tab { padding: 0 4px; border-radius: 9px 9px 0 0; }
+.snotes .page-tab.current { background: alpha(currentColor,0.08); }
+.snotes .snotes-tools, .snotes .snotes-presets { border-radius: 10px; padding: 2px; }
+.snotes .snotes-tools button.tool, .snotes .snotes-tools menubutton.tool > button {
+  border-radius: 8px; min-width: 40px; min-height: 38px;
+}
+.snotes .snotes-status, .snotes .snotes-zoom { border-radius: 10px; margin: 12px; }
+.snotes .snotes-status { padding: 5px 10px; }
+
+.midnight, .midnight .snotes-sidebar, .midnight .snotes-header, .midnight .tab-strip,
+.midnight splitview > sidebar, .midnight splitview > content {
+  background: #141318; color: #eeedf6; box-shadow: none;
+}
+.midnight .paper-frame { background: #1c1b20; border-color: #494650; }
+.midnight .page-tab.current { background: #1c1b20; }
+.midnight .snotes-sidebar searchentry { background: #36343b; box-shadow: none; color: #f7f4ff; }
+.midnight .snotes-sidebar searchentry > text > placeholder,
+.midnight .snotes-nav .dim-label, .midnight .nav-caption { opacity: 1; color: #aaa6b8; }
+.midnight .page-icon { color: #a4d1ff; }
+.midnight .snotes-nav row.page-row:selected,
+.midnight .snotes-nav row.page-row:selected:hover,
+.midnight .snotes-tools button.tool.active,
+.midnight .snotes-tools menubutton.tool.active > button {
+  background: #494357; color: #fcfaff;
+}
+.midnight .snotes-tools button.tool.active,
+.midnight .snotes-tools menubutton.tool.active > button { color: #dfd0ff; }
+.midnight .snotes-presets button.preset.selected { background: #494357; box-shadow: inset 0 0 0 1px #cbb6fc; }
+.midnight .snotes-status, .midnight .snotes-zoom, .midnight .snotes-selbar {
+  background: #242229; color: #e5dff4;
+  box-shadow: 0 0 0 1px #494650, 0 3px 9px alpha(black,0.20);
+}
+.midnight .snotes-tools, .midnight .snotes-presets { background: #211f25; }
+.midnight .snotes-sidebar-foot { border-color: #494650; }
+.notes-panel { padding: 10px 14px 14px; }
+.notes-panel .user-message { padding: 10px; border-radius: 9px; background: alpha(@accent_bg_color,0.15); }
+.notes-panel .citation { padding: 7px; font-weight: normal; }
+.midnight .notes-panel { background: #141318; }
+.midnight .notes-panel entry { background: #36343b; border-radius: 7px; }
+.midnight .notes-panel .citation { color: #b9dafe; background: #242229; }
+.midnight .notes-panel .citation:hover { background: #494357; }

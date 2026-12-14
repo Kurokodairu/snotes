@@ -10,6 +10,9 @@
 //! Everything here is plain data and blocking I/O; the GUI runs it on a
 //! worker, the CLI (`snotes transcribe-page`) directly.
 
+mod context;
+mod lines;
+
 use crate::engine::ink::{InkStroke, InkTool};
 use crate::free::FreeSession;
 use crate::session::Session;
@@ -39,16 +42,16 @@ const MAX_SIDE_PX: f64 = 2048.0;
 const HEADER: &str = "<!-- snotes-transcript schema=";
 const BLOCK: &str = "<!-- snotes-block ";
 
-/// The model to use: `$SNOTES_TRANSCRIBE_MODEL`, else [`DEFAULT_MODEL`].
+/// The model to use: `$SNOTES_TRANSCRIBE_MODEL`, else the selected backend’s default.
 pub fn model() -> String {
     std::env::var(MODEL_VAR)
         .ok()
         .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+        .unwrap_or_else(|| crate::transcribe::default_model().to_string())
 }
 
 /// Which part of the page a block is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum BlockKey {
     /// A deck row, by its 1-based slide number.
     Row(u32),
@@ -165,7 +168,10 @@ pub fn ink_hash(strokes: &[InkStroke]) -> String {
 /// with its strokes in page coordinates, top to bottom.
 pub fn deck_blocks(rows: Vec<(u32, Vec<InkStroke>)>) -> Vec<Block> {
     rows.into_iter()
-        .filter_map(|(slide, strokes)| Block::new(BlockKey::Row(slide), strokes))
+        .filter_map(|(slide, mut strokes)| {
+            strokes.retain(|s| s.text.is_none());
+            Block::new(BlockKey::Row(slide), strokes)
+        })
         .collect()
 }
 
@@ -174,6 +180,7 @@ pub fn deck_blocks(rows: Vec<(u32, Vec<InkStroke>)>) -> Vec<Block> {
 pub fn free_blocks(strokes: Vec<InkStroke>, gap: f64) -> Vec<Block> {
     let mut with_extent: Vec<(f64, f64, InkStroke)> = strokes
         .into_iter()
+        .filter(|s| s.text.is_none())
         .filter_map(|s| stroke_extent(&s).map(|(t, b, _, _)| (t, b, s)))
         .collect();
     with_extent.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -197,13 +204,21 @@ pub fn free_blocks(strokes: Vec<InkStroke>, gap: f64) -> Vec<Block> {
 pub struct PageInk {
     pub title: Option<String>,
     pub blocks: Vec<Block>,
+    slides: Option<context::Slides>,
 }
 
 /// Read a page folder and split its ink into blocks.
 pub fn load_page_blocks(dir: &Path) -> Result<PageInk, String> {
+    let mode =
+        context::Mode::parse(&std::env::var("SNOTES_TRANSCRIBE_CONTEXT").unwrap_or_default());
+    load_with_context(dir, mode)
+}
+
+fn load_with_context(dir: &Path, mode: context::Mode) -> Result<PageInk, String> {
     let page = PageDir::new(dir).load_page().map_err(|e| e.to_string())?;
+    let mut slides = None;
     let blocks = match page.body {
-        PageBody::Deck { .. } => {
+        PageBody::Deck { deck, .. } => {
             let mut session = Session::open(dir)?;
             let strokes = session.load_strokes()?;
             let layout = &session.layout;
@@ -216,13 +231,16 @@ pub fn load_page_blocks(dir: &Path) -> Result<PageInk, String> {
                     rows[i].1.push(s);
                 }
             }
-            deck_blocks(rows)
+            let mut blocks = deck_blocks(rows);
+            slides = context::Slides::prepare(mode, &session, &deck.sha256, &mut blocks);
+            blocks
         }
         PageBody::Free { .. } => free_blocks(FreeSession::open(dir)?.load_strokes()?, FREE_GAP),
     };
     Ok(PageInk {
         title: page.title,
         blocks,
+        slides,
     })
 }
 
@@ -240,14 +258,25 @@ fn sanitise(text: &str) -> String {
     text.trim().replace("<!--", "&lt;!--")
 }
 
-/// The Markdown file for `blocks`.
+/// Write a transcript without line positions, as in older builds.
+#[cfg(test)]
 pub fn format_transcript(title: Option<&str>, blocks: &[TranscriptBlock]) -> String {
+    format_with_ink(title, blocks, &[])
+}
+
+/// `lines` is an optional attribute of the v1 marker. Earlier readers ignore
+/// unknown attributes and still see one clean Markdown body per block.
+fn format_with_ink(title: Option<&str>, blocks: &[TranscriptBlock], ink: &[Block]) -> String {
+    let ink = ink
+        .iter()
+        .map(|block| (block.key, block))
+        .collect::<std::collections::HashMap<_, _>>();
     let mut out = format!("{HEADER}{TRANSCRIPT_SCHEMA} -->\n");
     out.push_str(
         "<!-- Generated from the handwriting; the ink is the original. Edits here are overwritten. -->\n",
     );
     if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
-        let _ = writeln!(out, "\n# {}", t.trim());
+        let _ = writeln!(out, "\n# {}", sanitise(t).replace(['\n', '\r'], " "));
     }
     for b in blocks {
         let key = match b.key {
@@ -255,9 +284,14 @@ pub fn format_transcript(title: Option<&str>, blocks: &[TranscriptBlock]) -> Str
             BlockKey::Free(n) => format!("block={n}"),
         };
         let (x, y, w, h) = b.bbox;
+        let lines = ink
+            .get(&b.key)
+            .filter(|block| block.hash == b.hash)
+            .map(|block| lines::encode(block, &b.text))
+            .unwrap_or_default();
         let _ = write!(
             out,
-            "\n{BLOCK}{key} hash={} bbox={x:.1},{y:.1},{w:.1},{h:.1} -->\n## {}\n",
+            "\n{BLOCK}{key} hash={} bbox={x:.1},{y:.1},{w:.1},{h:.1}{lines} -->\n## {}\n",
             b.hash,
             b.key.heading()
         );
@@ -272,6 +306,13 @@ pub fn format_transcript(title: Option<&str>, blocks: &[TranscriptBlock]) -> Str
 /// Read the blocks back out of a `transcript.md`. Lines outside blocks (the
 /// title, comments) are ignored; a block's text runs to the next block.
 pub fn parse_transcript(text: &str) -> Result<Vec<TranscriptBlock>, String> {
+    Ok(parse_with_lines(text)?
+        .into_iter()
+        .map(|(block, _)| block)
+        .collect())
+}
+
+pub fn parse_with_lines(text: &str) -> Result<Vec<(TranscriptBlock, Vec<Rect>)>, String> {
     let mut lines = text.lines();
     let schema = lines
         .next()
@@ -284,11 +325,14 @@ pub fn parse_transcript(text: &str) -> Result<Vec<TranscriptBlock>, String> {
             "transcript.md has schema {schema}, this version of SnoteS supports up to {TRANSCRIPT_SCHEMA}"
         ));
     }
-    let mut blocks: Vec<TranscriptBlock> = Vec::new();
+    let mut blocks = Vec::new();
     let mut body: Vec<&str> = Vec::new();
-    let finish = |blocks: &mut Vec<TranscriptBlock>, body: &mut Vec<&str>| {
-        if let Some(b) = blocks.last_mut() {
+    let finish = |blocks: &mut Vec<(TranscriptBlock, Vec<Rect>)>, body: &mut Vec<&str>| {
+        if let Some((b, boxes)) = blocks.last_mut() {
             b.text = body.join("\n").trim().to_string();
+            if !lines::valid(boxes, b.bbox, &b.text) {
+                boxes.clear();
+            }
         }
         body.clear();
     };
@@ -309,7 +353,8 @@ pub fn parse_transcript(text: &str) -> Result<Vec<TranscriptBlock>, String> {
     Ok(blocks)
 }
 
-fn parse_marker(rest: &str) -> Result<TranscriptBlock, String> {
+fn parse_marker(rest: &str) -> Result<(TranscriptBlock, Vec<Rect>), String> {
+    let mut boxes = Vec::new();
     let bad = || format!("bad block marker: {rest}");
     let rest = rest.trim().strip_suffix("-->").ok_or_else(bad)?;
     let (mut key, mut hash, mut bbox) = (None, None, None);
@@ -319,26 +364,26 @@ fn parse_marker(rest: &str) -> Result<TranscriptBlock, String> {
             "row" => key = Some(BlockKey::Row(v.parse().map_err(|_| bad())?)),
             "block" => key = Some(BlockKey::Free(v.parse().map_err(|_| bad())?)),
             "hash" => hash = Some(v.to_string()),
-            "bbox" => {
-                let n: Vec<f64> = v
-                    .split(',')
-                    .map(str::parse)
-                    .collect::<Result<_, _>>()
-                    .map_err(|_| bad())?;
-                let [x, y, w, h] = n[..] else {
-                    return Err(bad());
-                };
-                bbox = Some((x, y, w, h));
+            "bbox" => bbox = Some(lines::rect(v).ok_or_else(bad)?),
+            "lines" => {
+                boxes = v
+                    .split(';')
+                    .map(lines::rect)
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default()
             }
             _ => {}
         }
     }
-    Ok(TranscriptBlock {
-        key: key.ok_or_else(bad)?,
-        hash: hash.ok_or_else(bad)?,
-        bbox: bbox.ok_or_else(bad)?,
-        text: String::new(),
-    })
+    Ok((
+        TranscriptBlock {
+            key: key.ok_or_else(bad)?,
+            hash: hash.ok_or_else(bad)?,
+            bbox: bbox.ok_or_else(bad)?,
+            text: String::new(),
+        },
+        boxes,
+    ))
 }
 
 // ---- a run -----------------------------------------------------------------
@@ -378,16 +423,15 @@ fn overlap(a: Rect, b: Rect) -> f64 {
 /// Transcribe `blocks`, reusing the text of `old` blocks with the same hash.
 /// A failed block keeps its old text under its old hash, so it is retried
 /// next time; without old text it is left out. Never writes an error as text.
-pub fn transcribe_blocks(
-    blocks: &[Block],
+fn transcribe_blocks(
+    page: &PageInk,
     old: &[TranscriptBlock],
     transcriber: &dyn Transcriber,
-    render: &dyn Fn(&Block) -> Result<Vec<u8>, String>,
     progress: &mut dyn FnMut(&Block, &Outcome),
 ) -> Vec<TranscriptBlock> {
     let mut out = Vec::new();
     let mut no_key = false;
-    for block in blocks {
+    for block in &page.blocks {
         // The same block first: two blocks can have the same shape.
         let same = old
             .iter()
@@ -406,11 +450,18 @@ pub fn transcribe_blocks(
         let result = if no_key {
             Err(TranscribeError::NoKey.to_string())
         } else {
-            render(block).and_then(|png| {
-                transcriber.transcribe(&png, None).map_err(|e| {
-                    no_key |= e == TranscribeError::NoKey;
-                    e.to_string()
-                })
+            render_block(block).and_then(|png| {
+                let (text, crop) = page
+                    .slides
+                    .as_ref()
+                    .map(|s| s.for_block(block))
+                    .unwrap_or_default();
+                transcriber
+                    .transcribe_with_crop(&png, text, crop.as_deref())
+                    .map_err(|e| {
+                        no_key |= e == TranscribeError::NoKey;
+                        e.to_string()
+                    })
             })
         };
         match result {
@@ -475,21 +526,15 @@ pub fn run_page(
         blocks: page.blocks.len(),
         ..Report::default()
     };
-    let done = transcribe_blocks(
-        &page.blocks,
-        &old,
-        transcriber,
-        &render_block,
-        &mut |b, o| {
-            match o {
-                Outcome::Reused => report.reused += 1,
-                Outcome::Sent => report.sent += 1,
-                Outcome::Failed(_) => report.failed += 1,
-            }
-            progress(b, o);
-        },
-    );
-    let text = format_transcript(page.title.as_deref(), &done);
+    let done = transcribe_blocks(&page, &old, transcriber, &mut |b, o| {
+        match o {
+            Outcome::Reused => report.reused += 1,
+            Outcome::Sent => report.sent += 1,
+            Outcome::Failed(_) => report.failed += 1,
+        }
+        progress(b, o);
+    });
+    let text = format_with_ink(page.title.as_deref(), &done, &page.blocks);
     let unchanged = existing.as_deref() == Some(text.as_str());
     if !unchanged && (existing.is_some() || !done.is_empty()) {
         store.save_transcript(&text).map_err(|e| e.to_string())?;
@@ -543,6 +588,8 @@ mod tests {
 
     fn line(from: (f64, f64), to: (f64, f64)) -> InkStroke {
         InkStroke {
+            text: None,
+            times: Vec::new(),
             tool: InkTool::Pen,
             colour: [0.0, 0.0, 0.0, 1.0],
             width: 2.0,
@@ -741,6 +788,7 @@ mod tests {
 
     fn store_stroke(s: &InkStroke) -> Stroke {
         Stroke {
+            text: None,
             tool: StrokeTool::Pen,
             colour: s.colour,
             width: s.width,

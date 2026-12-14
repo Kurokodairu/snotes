@@ -18,20 +18,23 @@ const CACHE_SCHEMA: u32 = 1;
 const CONTEXT: usize = 40;
 
 /// Where a piece of page text came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     Slide,
     Handwriting,
 }
 
 /// One searchable piece of a page: a slide's text or a transcript block.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub key: BlockKey,
     pub source: Source,
     pub text: String,
     /// The ink's box in page units, for handwriting.
     pub bbox: Option<Rect>,
+    /// One per nonempty line, or empty if ink and text could not be aligned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_boxes: Vec<Rect>,
 }
 
 /// The searchable text of one page.
@@ -137,6 +140,7 @@ pub fn page_text(dir: &Path, title: &str, cache: &SlideCache) -> PageText {
                     entries.push(Entry {
                         key: BlockKey::Row(row.slide),
                         source: Source::Slide,
+                        line_boxes: Vec::new(),
                         text: text.to_string(),
                         bbox: None,
                     });
@@ -145,12 +149,13 @@ pub fn page_text(dir: &Path, title: &str, cache: &SlideCache) -> PageText {
         }
     }
     if let Ok(Some(text)) = store.load_transcript() {
-        if let Ok(blocks) = transcript::parse_transcript(&text) {
-            for block in blocks {
+        if let Ok(blocks) = transcript::parse_with_lines(&text) {
+            for (block, line_boxes) in blocks {
                 if !block.text.trim().is_empty() {
                     entries.push(Entry {
                         key: block.key,
                         source: Source::Handwriting,
+                        line_boxes,
                         text: block.text,
                         bbox: Some(block.bbox),
                     });
@@ -167,6 +172,9 @@ pub fn page_text(dir: &Path, title: &str, cache: &SlideCache) -> PageText {
 
 /// The text of every page in the library.
 pub fn build_index(snapshot: &Snapshot, library_root: &Path) -> Vec<PageText> {
+    if let Ok(pages) = crate::index::pages(snapshot, library_root) {
+        return pages;
+    }
     let cache = SlideCache::new(library_root);
     snapshot
         .notebooks
@@ -191,24 +199,37 @@ pub fn search(index: &[PageText], query: &str) -> Vec<ContentHit> {
     }
     let mut hits = Vec::new();
     for page in index {
-        let mut page_hits: Vec<ContentHit> = page
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let hay = fold(&entry.text);
-                if !words.iter().all(|w| hay.contains(w.as_str())) {
-                    return None;
+        let mut page_hits = Vec::new();
+        for entry in &page.entries {
+            let matches = |text: &str| {
+                let hay = fold(text);
+                words.iter().all(|word| hay.contains(word.as_str()))
+            };
+            let hit = |text: &str, bbox| ContentHit {
+                page: page.page.clone(),
+                title: page.title.clone(),
+                key: entry.key,
+                source: entry.source,
+                snippet: snippet(text, &words[0]),
+                bbox,
+            };
+            if !matches(&entry.text) {
+                continue;
+            }
+            let before = page_hits.len();
+            if !entry.line_boxes.is_empty() {
+                let lines = entry.text.lines().filter(|line| !line.trim().is_empty());
+                for (line, bbox) in lines.zip(&entry.line_boxes) {
+                    if matches(line) {
+                        page_hits.push(hit(line, Some(*bbox)));
+                    }
                 }
-                Some(ContentHit {
-                    page: page.page.clone(),
-                    title: page.title.clone(),
-                    key: entry.key,
-                    source: entry.source,
-                    snippet: snippet(&entry.text, &words[0]),
-                    bbox: entry.bbox,
-                })
-            })
-            .collect();
+            }
+            // Legacy transcripts, uncertain geometry and multi-line queries.
+            if page_hits.len() == before {
+                page_hits.push(hit(&entry.text, entry.bbox));
+            }
+        }
         page_hits.sort_by_key(|h| h.source != Source::Handwriting);
         hits.extend(page_hits);
     }
@@ -268,6 +289,7 @@ mod tests {
             key: BlockKey::Row(n),
             source: Source::Slide,
             text: text.into(),
+            line_boxes: Vec::new(),
             bbox: None,
         }
     }
@@ -277,6 +299,7 @@ mod tests {
             key: BlockKey::Row(n),
             source: Source::Handwriting,
             text: text.into(),
+            line_boxes: Vec::new(),
             bbox: Some((0.0, 10.0, 100.0, 50.0)),
         }
     }
@@ -343,6 +366,7 @@ mod tests {
         let pdf = crate::engine::pdf::test_pdf(&[(200, 100), (200, 100)]);
         std::fs::write(dir.join("deck.pdf"), &pdf).unwrap();
         let page = PageFile::new_deck(DeckRef {
+            mode: Default::default(),
             file: "deck.pdf".into(),
             sha256: "ab12".into(),
             pages: 2,

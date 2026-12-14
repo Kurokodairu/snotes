@@ -1,9 +1,9 @@
 //! GTK widget that hosts the ink engine: forwards pen input in, draws the
-//! engine out. Phase 0 spike, no page/row model yet.
+//! engine out. Deck and free pages share one engine and a serial save queue.
 
-use crate::engine::pdf;
 use crate::engine::{InkEngine, PenSample, PenTool, Rgba, Tool, Update};
 use crate::free::{FreeSavePlan, FreeSession};
+use crate::layout::DeckMode;
 use crate::session::{SavePlan, Session};
 use crate::state::{InkSettings, PaperPattern};
 use gtk4::prelude::*;
@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod free;
+#[cfg(test)]
+mod regression;
 mod selection;
 mod transcription;
 
@@ -40,6 +42,8 @@ enum Opened {
 }
 
 /// What a save has to write, for either kind of page.
+type SaveReceiver = std::sync::mpsc::Receiver<Result<Plan, String>>;
+
 enum Plan {
     Deck(SavePlan),
     Free(FreeSavePlan),
@@ -57,15 +61,6 @@ impl Plan {
         match self {
             Self::Deck(p) => p.run(),
             Self::Free(p) => p.run(),
-        }
-    }
-}
-
-impl Clone for Plan {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Deck(p) => Self::Deck(p.clone()),
-            Self::Free(p) => Self::Free(p.clone()),
         }
     }
 }
@@ -118,8 +113,6 @@ const SQUARE: f64 = 25.0;
 /// Squares smaller than this many screen pixels are thinned out.
 const SQUARE_MIN_PX: f64 = 6.0;
 
-/// Writing margin shown beside the slide when a page is fitted to the window.
-const FIT_MARGIN_W: f64 = 500.0;
 /// Document units that span the window when a free page is fitted.
 const FIT_FREE_W: f64 = 1000.0;
 
@@ -190,7 +183,7 @@ impl Canvas {
             .session
             .borrow()
             .as_ref()
-            .map_or(FIT_FREE_W, |s| s.layout.slide_w() + FIT_MARGIN_W);
+            .map_or(FIT_FREE_W, Session::fit_width);
         let update = self.fit_update(&mut imp.engine.borrow_mut(), content);
         self.apply(update);
     }
@@ -248,6 +241,10 @@ impl Canvas {
     /// Import a lecture PDF as a new deck page in the selected section and
     /// open it. The page is titled after the file.
     pub fn import_pdf(&self, pdf_path: PathBuf) {
+        self.import_as(pdf_path, DeckMode::Right)
+    }
+
+    pub fn import_as(&self, pdf_path: PathBuf, mode: DeckMode) {
         let title = pdf_path
             .file_stem()
             .map_or_else(|| "Lecture".into(), |s| s.to_string_lossy().into_owned());
@@ -255,13 +252,19 @@ impl Canvas {
             return;
         };
         self.status("Importing…");
-        self.start_session(move || Session::import(&pdf_path, &dir, Some(title)).map(Opened::Deck));
+        self.start_session(move || match mode {
+            DeckMode::Canvas => {
+                FreeSession::import_pdf(&pdf_path, &dir, Some(title)).map(Opened::Free)
+            }
+            _ => Session::import_as(&pdf_path, &dir, Some(title), mode).map(Opened::Deck),
+        });
     }
 
     /// Open a page folder (unless it is open already) and scroll to
     /// `reveal`, highlighting the handwriting there for a moment.
     pub fn open_page_at(&self, dir: PathBuf, reveal: Reveal) {
         if self.page_path().as_deref() == Some(dir.as_path()) {
+            self.cancel_open();
             self.reveal(reveal);
             return;
         }
@@ -308,6 +311,13 @@ impl Canvas {
     /// Open an existing page folder.
     pub fn open_page(&self, dir: PathBuf) {
         self.imp().pending_reveal.borrow_mut().take();
+        if self.page_path().as_ref() == Some(&dir) {
+            self.cancel_open();
+            if !self.imp().dirty.get() {
+                self.status_saved();
+            }
+            return;
+        }
         self.status("Opening…");
         self.start_session(move || open_any(&dir));
     }
@@ -322,6 +332,31 @@ impl Canvas {
         self.start_session(move || {
             FreeSession::create(&dir, Some("Exercise".into())).map(Opened::Free)
         });
+    }
+
+    pub fn location(&self) -> Option<crate::chat::Location> {
+        let path = self.page_path()?;
+        let imp = self.imp();
+        let (_, oy, zoom) = imp.engine.borrow().view();
+        let y = (oy + f64::from(self.height()) / 2.) / zoom;
+        let slide = imp
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.layout.owner_row(y).map(|i| s.layout.row(i).slide));
+        Some(crate::chat::Location {
+            path,
+            slide,
+            y: if slide.is_none() {
+                (y / 64.).round() as i64 * 64
+            } else {
+                0
+            },
+        })
+    }
+
+    pub fn transcript_revision(&self) -> u64 {
+        self.imp().transcript_revision.get()
     }
 
     /// Folder of the open page.
@@ -351,16 +386,19 @@ impl Canvas {
 
     /// Close the open page (after it was deleted): flush it, then show the
     /// empty canvas.
-    pub fn close_page(&self) {
-        // The page is gone: nothing to transcribe.
-        self.cancel_transcription_timer();
-        self.save_blocking();
+    pub fn close_page(&self) -> bool {
+        // Closing a tab must leave the current page intact on failure.
+        if !self.leave_page() {
+            return false;
+        }
+        self.cancel_open();
         let imp = self.imp();
         *imp.session.borrow_mut() = None;
         *imp.free.borrow_mut() = None;
         imp.slides.borrow_mut().clear();
         imp.slide_requested.borrow_mut().clear();
         imp.image_textures.borrow_mut().clear();
+        imp.image_requested.borrow_mut().clear();
         imp.selected.borrow_mut().take();
         imp.drag.borrow_mut().take();
         imp.generation.set(imp.generation.get() + 1);
@@ -374,6 +412,7 @@ impl Canvas {
         self.apply(update);
         self.status("");
         self.queue_draw();
+        true
     }
 
     fn page_opened(&self) {
@@ -388,15 +427,58 @@ impl Canvas {
         }
     }
 
+    fn cancel_open(&self) {
+        let imp = self.imp();
+        imp.open_id.set(imp.open_id.get().wrapping_add(1));
+        imp.pending_reveal.borrow_mut().take();
+    }
+
     /// Run the slow part (reading and parsing the PDF) off the main thread.
     fn start_session(&self, load: impl FnOnce() -> Result<Opened, String> + Send + 'static) {
+        self.cancel_open();
+        let request = self.imp().open_id.get();
         let obj = self.downgrade();
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(load).await;
+            let result = gio::spawn_blocking(move || {
+                let mut page = load()?;
+                let strokes = match &mut page {
+                    Opened::Deck(s) => s.load_strokes()?,
+                    Opened::Free(s) => s.load_strokes()?,
+                };
+                Ok::<_, String>((page, strokes))
+            })
+            .await;
             let Some(obj) = obj.upgrade() else { return };
+            if obj.imp().open_id.get() != request {
+                return;
+            }
             match result {
-                Ok(Ok(Opened::Deck(session))) => obj.open_session(session),
-                Ok(Ok(Opened::Free(session))) => obj.open_free(session),
+                Ok(Ok((page, strokes))) => {
+                    // Keep the old page editable while its final write is running.
+                    // If more ink arrived, flush that too before swapping engines.
+                    while obj.imp().saving.get() || obj.imp().dirty.get() {
+                        if !obj.imp().saving.get() {
+                            obj.save_in_background();
+                        }
+                        while obj.imp().saving.get() {
+                            glib::timeout_future(Duration::from_millis(10)).await;
+                            if obj.imp().open_id.get() != request {
+                                return;
+                            }
+                        }
+                        if obj.imp().save_failed.get() {
+                            return;
+                        }
+                    }
+                    if !obj.leave_page() {
+                        return;
+                    }
+                    obj.imp().found.borrow_mut().take();
+                    match page {
+                        Opened::Deck(session) => obj.open_session(session, strokes),
+                        Opened::Free(session) => obj.open_free(session, strokes),
+                    }
+                }
                 Ok(Err(e)) => {
                     obj.imp().pending_reveal.borrow_mut().take();
                     obj.status(&format!("Could not open page: {e}"))
@@ -409,21 +491,12 @@ impl Canvas {
         });
     }
 
-    fn open_session(&self, mut session: Session) {
-        // Flush the page that is being left.
-        self.leave_page();
-        let strokes = match session.load_strokes() {
-            Ok(s) => s,
-            Err(e) => {
-                self.status(&format!("Could not read ink: {e}"));
-                return;
-            }
-        };
+    fn open_session(&self, session: Session, strokes: Vec<crate::engine::ink::InkStroke>) {
         let imp = self.imp();
         let update = {
             let mut engine = imp.engine.borrow_mut();
             let mut update = engine.import_strokes(&strokes, &session.boundaries());
-            update.merge(self.fit_update(&mut engine, session.layout.slide_w() + FIT_MARGIN_W));
+            update.merge(self.fit_update(&mut engine, session.fit_width()));
             update
         };
         imp.slides.borrow_mut().clear();
@@ -433,6 +506,7 @@ impl Canvas {
         imp.dirty.set(false);
         *imp.free.borrow_mut() = None;
         imp.image_textures.borrow_mut().clear();
+        imp.image_requested.borrow_mut().clear();
         *imp.session.borrow_mut() = Some(session);
         self.apply(update);
         self.status("Saved");
@@ -473,6 +547,7 @@ impl Canvas {
             self.apply(update);
         }
         if !shifts.is_empty() {
+            imp.invalidate_backdrop();
             self.mark_dirty();
         }
     }
@@ -482,7 +557,9 @@ impl Canvas {
         // The pen is busy: transcription waits until it rests again.
         self.cancel_transcription_timer();
         imp.dirty.set(true);
-        self.status("Unsaved changes…");
+        if !imp.save_failed.get() && imp.save_timer.borrow().is_none() {
+            self.status("Unsaved changes…");
+        }
         if imp.save_timer.borrow().is_some() {
             return;
         }
@@ -499,10 +576,11 @@ impl Canvas {
     /// Plan on the main thread (cheap), write on a worker.
     fn save_in_background(&self) {
         let imp = self.imp();
-        if imp.saving.get() {
+        if imp.saving.get() || !imp.dirty.get() {
             // Rescheduled when the running save finishes.
             return;
         }
+        imp.save_failed.set(false);
         let Some(plan) = self.plan_save() else { return };
         imp.dirty.set(false);
         if plan.is_empty() {
@@ -511,37 +589,57 @@ impl Canvas {
         }
         imp.saving.set(true);
         self.status("Saving…");
+        let (tx, rx) = std::sync::mpsc::channel();
+        *imp.writer.borrow_mut() = Some(rx);
+        let id = imp.write_id.get().wrapping_add(1);
+        imp.write_id.set(id);
+        // Start synchronously so a close request can wait without pumping GTK.
+        let task = gio::spawn_blocking(move || {
+            let _ = tx.send(plan.run().map(|()| plan));
+        });
         let obj = self.downgrade();
-        let generation = imp.generation.get();
         glib::spawn_future_local(async move {
-            let job = plan.clone();
-            let result = gio::spawn_blocking(move || job.run()).await;
+            let _ = task.await;
             let Some(obj) = obj.upgrade() else { return };
             let imp = obj.imp();
-            imp.saving.set(false);
-            if imp.generation.get() != generation {
+            if imp.write_id.get() != id || !imp.saving.get() {
                 return;
             }
-            match result {
-                Ok(Ok(())) => {
-                    obj.mark_saved(&plan);
-                    if imp.dirty.get() {
-                        obj.mark_dirty();
-                    } else {
-                        obj.status_saved();
-                        obj.schedule_transcription();
-                    }
-                }
-                Ok(Err(e)) => {
-                    imp.dirty.set(true);
-                    obj.status(&format!("Save failed: {e}"));
-                }
-                Err(_) => obj.status("Save failed: internal error"),
+            if !obj.finish_write() {
+                return;
+            }
+            if imp.dirty.get() {
+                obj.mark_dirty();
+            } else {
+                obj.status_saved();
+                obj.schedule_transcription();
             }
         });
     }
 
-    /// Folder name of the open page, whichever kind it is.
+    fn save_error(&self, e: &str) -> bool {
+        self.imp().save_failed.set(true);
+        self.mark_dirty();
+        self.status(&format!("Save failed: {e}"));
+        false
+    }
+
+    fn finish_write(&self) -> bool {
+        let imp = self.imp();
+        let Some(rx) = imp.writer.borrow_mut().take() else {
+            return true;
+        };
+        imp.saving.set(false);
+        match rx.recv() {
+            Ok(Ok(plan)) => {
+                self.mark_saved(&plan);
+                true
+            }
+            Ok(Err(e)) => self.save_error(&e),
+            Err(_) => self.save_error("worker stopped"),
+        }
+    }
+
     fn page_name(&self) -> Option<String> {
         let imp = self.imp();
         let path = if let Some(s) = imp.session.borrow().as_ref() {
@@ -565,7 +663,10 @@ impl Canvas {
         let imp = self.imp();
         let (strokes, skipped) = imp.engine.borrow().export_strokes();
         if skipped > 0 {
-            eprintln!("{skipped} strokes cannot be saved yet (text, images, other shapes)");
+            self.save_error(&format!(
+                "{skipped} unsupported strokes. Undo the paste and retry."
+            ));
+            return None;
         }
         if let Some(session) = imp.session.borrow().as_ref() {
             return Some(Plan::Deck(session.plan_save(&strokes)));
@@ -627,22 +728,30 @@ impl Canvas {
     }
 
     /// Write everything now, for closing the window or switching pages.
-    pub fn save_blocking(&self) {
+    pub fn save_blocking(&self) -> bool {
         let imp = self.imp();
         if let Some(id) = imp.save_timer.borrow_mut().take() {
             id.remove();
         }
-        let Some(plan) = self.plan_save() else { return };
-        if plan.is_empty() {
-            return;
+        if !self.finish_write() {
+            return false;
         }
-        match plan.run() {
-            Ok(()) => {
-                self.mark_saved(&plan);
-                imp.dirty.set(false);
+        if !imp.dirty.get() {
+            return true;
+        }
+        imp.save_failed.set(false);
+        let Some(plan) = self.plan_save() else {
+            return !imp.save_failed.get();
+        };
+        if !plan.is_empty() {
+            if let Err(e) = plan.run() {
+                return self.save_error(&e);
             }
-            Err(e) => self.status(&format!("Save failed: {e}")),
+            self.mark_saved(&plan);
         }
+        imp.dirty.set(false);
+        self.status_saved();
+        true
     }
 
     fn pan_by(&self, dx: f64, dy: f64) {
@@ -708,6 +817,7 @@ impl Canvas {
             .as_mut()
             .is_some_and(|s| s.follow_boundaries(&ys));
         if changed {
+            imp.invalidate_backdrop();
             self.queue_draw();
         }
         changed
@@ -754,8 +864,21 @@ mod imp {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
+    #[derive(PartialEq)]
+    struct Backdrop {
+        view: (f64, f64, f64),
+        size: (f64, f64),
+        scale: i32,
+        generation: u32,
+        dark: bool,
+        paper: PaperPattern,
+    }
+
     #[derive(Default)]
     pub struct Canvas {
+        // Rnote already caches finished strokes. Keep the paper, grid, PDF
+        // textures and separators in one immutable GSK node during pen input.
+        backdrop: RefCell<Option<(Backdrop, gsk::RenderNode)>>,
         pub(super) engine: RefCell<InkEngine>,
         pub(super) pen_state: Cell<PenState>,
         /// A stylus side button (button 2 or 3) is held. It turns the stroke
@@ -773,8 +896,9 @@ mod imp {
         pub(super) session: RefCell<Option<Session>>,
         /// The open page when it is a free page (at most one of the two is set).
         pub(super) free: RefCell<Option<FreeSession>>,
-        /// Decoded images of a free page, by asset path.
+        /// Decoded images and movable PDF slides, by object id.
         pub(super) image_textures: RefCell<HashMap<String, gdk::Texture>>,
+        pub(super) image_requested: RefCell<HashMap<String, f64>>,
         /// Dragging moves pasted images instead of drawing.
         pub(super) move_mode: Cell<bool>,
         /// Mouse and touch draw like the pen (default: they pan).
@@ -792,6 +916,7 @@ mod imp {
         /// Rendered slides by slide number, with the scale they were rendered at.
         pub(super) slides: RefCell<HashMap<u32, (gdk::Texture, f64)>>,
         /// Highest scale requested per slide, so each is rendered once.
+        pub(super) renders: Cell<u8>,
         pub(super) slide_requested: RefCell<HashMap<u32, f64>>,
         /// Bumped when a page opens, so late results for the old page are dropped.
         pub(super) generation: Cell<u32>,
@@ -799,8 +924,13 @@ mod imp {
         pub(super) active_row: Cell<Option<usize>>,
         pub(super) dirty: Cell<bool>,
         pub(super) saving: Cell<bool>,
+        pub(super) save_failed: Cell<bool>,
+        pub(super) writer: RefCell<Option<super::SaveReceiver>>,
+        pub(super) write_id: Cell<u64>,
+        pub(super) open_id: Cell<u64>,
         pub(super) save_timer: RefCell<Option<glib::SourceId>>,
         /// Transcribe handwriting in the background (the menu switch).
+        pub(super) transcript_revision: Cell<u64>,
         pub(super) transcribe_on: Cell<bool>,
         /// The idle timer of the page waiting to be transcribed.
         pub(super) transcribe_timer: RefCell<Option<(glib::SourceId, PathBuf)>>,
@@ -956,7 +1086,7 @@ mod imp {
             let obj = self.obj();
             let (w, h) = (f64::from(obj.width()), f64::from(obj.height()));
             snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
-            self.draw_page(snapshot, w, h);
+            self.draw_backdrop(snapshot, w, h);
             if let Err(e) = self.engine.borrow().draw(snapshot, w, h) {
                 eprintln!("snapshot failed: {e}");
             }
@@ -981,6 +1111,38 @@ mod imp {
     }
 
     impl Canvas {
+        pub(super) fn invalidate_backdrop(&self) {
+            self.backdrop.borrow_mut().take();
+        }
+
+        fn draw_backdrop(&self, snapshot: &gtk4::Snapshot, w: f64, h: f64) {
+            if self.session.borrow().is_none() {
+                self.invalidate_backdrop();
+                self.draw_page(snapshot, w, h);
+                return;
+            }
+            let key = Backdrop {
+                view: self.engine.borrow().view(),
+                size: (w, h),
+                scale: self.obj().scale_factor(),
+                generation: self.generation.get(),
+                dark: self.dark.get(),
+                paper: self.paper_pattern.get(),
+            };
+            if let Some((previous, node)) = self.backdrop.borrow().as_ref() {
+                if *previous == key {
+                    snapshot.append_node(node);
+                    return;
+                }
+            }
+            let layer = gtk4::Snapshot::new();
+            self.draw_page(&layer, w, h);
+            if let Some(node) = layer.to_node() {
+                snapshot.append_node(&node);
+                *self.backdrop.borrow_mut() = Some((key, node));
+            }
+        }
+
         /// The page: white sheet, slides, then (drawn by the caller) ink on top.
         fn draw_page(&self, snapshot: &gtk4::Snapshot, w: f64, h: f64) {
             let (ox, oy, zoom) = self.engine.borrow().view();
@@ -1015,30 +1177,22 @@ mod imp {
 
             // Rows in view, and a margin of rows whose slides stay in memory.
             let (top_doc, bottom_doc) = (oy / zoom, (oy + h) / zoom);
-            let visible: Vec<usize> = (0..layout.len())
-                .filter(|&i| layout.bottom(i) >= top_doc && layout.top(i) <= bottom_doc)
-                .collect();
-            let (first, last) = match (visible.first(), visible.last()) {
-                (Some(f), Some(l)) => (*f, *l),
-                _ => (0, 0),
-            };
-            let keep: std::collections::HashSet<u32> = (first.saturating_sub(SLIDE_KEEP_ROWS)
-                ..=(last + SLIDE_KEEP_ROWS).min(layout.len().saturating_sub(1)))
-                .map(|i| layout.row(i).slide)
-                .collect();
-            self.slides
-                .borrow_mut()
-                .retain(|slide, _| keep.contains(slide));
+            let visible = layout.visible(top_doc, bottom_doc);
+            let (first, last) = (visible.start, visible.end.saturating_sub(1));
+            let keep = first.saturating_sub(SLIDE_KEEP_ROWS)
+                ..(last + SLIDE_KEEP_ROWS + 1).min(layout.len());
+            let nearby = |slide: &u32| keep.clone().any(|i| layout.row(i).slide == *slide);
+            self.slides.borrow_mut().retain(|slide, _| nearby(slide));
             self.slide_requested
                 .borrow_mut()
-                .retain(|slide, _| keep.contains(slide));
+                .retain(|slide, _| nearby(slide));
 
             let scale = slide_scale(zoom * f64::from(self.obj().scale_factor()));
             snapshot.save();
             snapshot.translate(&graphene::Point::new(-ox as f32, -oy as f32));
             snapshot.scale(zoom as f32, zoom as f32);
             let (edge, line) = (look.edge, look.line);
-            for &i in &visible {
+            for i in visible {
                 let slide = layout.row(i).slide;
                 let (x, y, sw, sh) = layout.slide_rect(i);
                 let slide_rect = rect(x, y, sw, sh);
@@ -1111,21 +1265,29 @@ mod imp {
                 if requested.get(&slide).is_some_and(|s| *s >= scale) {
                     return;
                 }
+                // No unbounded backlog while flicking through a lecture.
+                if self.renders.get() >= 2 {
+                    return;
+                }
                 requested.insert(slide, scale);
             }
-            let (pdf_bytes, slide_w) = match self.session.borrow().as_ref() {
-                Some(s) => (s.pdf(), s.layout.slide_w()),
+            let (renderer, slide_w) = match self.session.borrow().as_ref() {
+                Some(s) => (s.renderer.clone(), s.layout.slide_w()),
                 None => return,
             };
+            self.renders.set(self.renders.get() + 1);
             let generation = self.generation.get();
             let obj = self.obj().downgrade();
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || {
-                    pdf::render_slide(&pdf_bytes, slide as usize - 1, slide_w, scale)
+                    renderer.render(slide as usize - 1, slide_w, scale)
                 })
                 .await;
                 let Some(obj) = obj.upgrade() else { return };
                 let imp = obj.imp();
+                imp.renders.set(imp.renders.get() - 1);
+                imp.invalidate_backdrop();
+                obj.queue_draw();
                 if imp.generation.get() != generation {
                     return;
                 }
@@ -1140,7 +1302,7 @@ mod imp {
                             bitmap.pixel_width as usize * 4,
                         );
                         // Dropped again if the slide scrolled out of the keep range.
-                        if imp.slide_requested.borrow().contains_key(&slide) {
+                        if imp.slide_requested.borrow().get(&slide) == Some(&scale) {
                             imp.slides
                                 .borrow_mut()
                                 .insert(slide, (texture.upcast(), scale));

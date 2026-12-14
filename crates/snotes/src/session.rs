@@ -2,12 +2,11 @@
 //! engine's page-coordinate ink and the per-row ink files. No GTK, no engine
 //! state: the canvas feeds it strokes and runs the save plans on a worker.
 
-// Wired into the canvas in the next step.
 #![allow(dead_code)]
 
 use crate::engine::ink::{InkStroke, InkTool};
 use crate::engine::pdf;
-use crate::layout::{DeckLayout, Shift, DEFAULT_SLIDE_W, MAX_STAY_REACH};
+use crate::layout::{DeckLayout, DeckMode, Shift, DEFAULT_SLIDE_W, MAX_STAY_REACH, SLIDE_X};
 use crate::store::{
     DeckRef, InkFile, PageBody, PageDir, PageFile, RowSpec, Stroke, StrokeTool, SCHEMA,
 };
@@ -28,13 +27,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
 pub struct Session {
     dir: PageDir,
     pdf: Arc<Vec<u8>>,
+    pub renderer: Arc<pdf::Deck>,
     pub layout: DeckLayout,
     deck: DeckRef,
     /// Kept so every save writes the page's title back.
     title: Option<String>,
     /// What is on disk, to write only what changed.
     saved_rows: Vec<RowSpec>,
-    saved_ink: HashMap<u32, InkFile>,
+    saved_ink: HashMap<u32, Arc<InkFile>>,
 }
 
 /// Everything a save has to write, detached from the session so it can run
@@ -44,6 +44,8 @@ pub struct SavePlan {
     dir: PageDir,
     page: Option<PageFile>,
     ink: Vec<(u32, InkFile)>,
+    previous: HashMap<u32, Arc<InkFile>>,
+    previous_rows: Vec<RowSpec>,
 }
 
 impl SavePlan {
@@ -54,13 +56,27 @@ impl SavePlan {
     /// Ink files first, `page.json` last, so a crash in between leaves a page
     /// that still opens.
     pub fn run(&self) -> Result<(), String> {
+        if !self.dir.path().join("page.json").is_file() {
+            return Err("Page was moved or deleted".into());
+        }
         for (slide, ink) in &self.ink {
             self.dir
-                .save_row_ink(*slide, ink)
+                .checked_ink(Some(*slide), self.previous.get(slide).map(Arc::as_ref), ink)
                 .map_err(|e| e.to_string())?;
         }
         if let Some(page) = &self.page {
-            self.dir.save_page(page).map_err(|e| e.to_string())?;
+            let PageBody::Deck { deck, .. } = &page.body else {
+                unreachable!()
+            };
+            self.dir
+                .checked_page(
+                    &PageBody::Deck {
+                        deck: deck.clone(),
+                        rows: self.previous_rows.clone(),
+                    },
+                    page,
+                )
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -70,20 +86,52 @@ impl Session {
     /// Create a deck page in `page_dir` from the PDF at `pdf_path`, with
     /// `title` as its display name.
     pub fn import(pdf_path: &Path, page_dir: &Path, title: Option<String>) -> Result<Self, String> {
+        Self::import_as(pdf_path, page_dir, title, DeckMode::Right)
+    }
+
+    pub fn import_as(
+        pdf_path: &Path,
+        page_dir: &Path,
+        title: Option<String>,
+        mode: DeckMode,
+    ) -> Result<Self, String> {
+        if mode == DeckMode::Canvas {
+            return Err("Use a free page for movable slides".into());
+        }
         let bytes = std::fs::read(pdf_path).map_err(|e| format!("cannot read PDF: {e}"))?;
-        let aspects = pdf::page_aspects(&bytes)?;
-        std::fs::create_dir_all(page_dir).map_err(|e| e.to_string())?;
-        std::fs::write(page_dir.join(PDF_FILE), &bytes).map_err(|e| e.to_string())?;
+        let bytes = Arc::new(bytes);
+        let renderer = Arc::new(pdf::Deck::parse(bytes.clone())?);
+        let aspects = renderer.aspects();
         let page = PageFile::new_deck(DeckRef {
             file: PDF_FILE.into(),
             sha256: sha256_hex(&bytes),
             pages: u32::try_from(aspects.len()).map_err(|_| "too many pages")?,
             slide_width: DEFAULT_SLIDE_W,
+            mode,
         })
         .with_title(title);
+        let PageBody::Deck { deck, rows } = &page.body else {
+            unreachable!()
+        };
+        let layout = DeckLayout::new(rows, &aspects, deck.slide_width)?;
         let dir = PageDir::new(page_dir);
+        std::fs::create_dir_all(page_dir).map_err(|e| e.to_string())?;
+        crate::store::fsio::write_bytes_atomic(&page_dir.join(PDF_FILE), &bytes)
+            .map_err(|e| e.to_string())?;
         dir.save_page(&page).map_err(|e| e.to_string())?;
-        Self::open(page_dir)
+        let PageBody::Deck { deck, rows } = page.body else {
+            unreachable!()
+        };
+        Ok(Self {
+            dir,
+            pdf: bytes,
+            renderer,
+            layout,
+            deck,
+            title: page.title,
+            saved_rows: rows,
+            saved_ink: HashMap::new(),
+        })
     }
 
     pub fn open(page_dir: &Path) -> Result<Self, String> {
@@ -100,17 +148,30 @@ impl Session {
                 deck.file
             ));
         }
-        let aspects = pdf::page_aspects(&bytes)?;
+        let bytes = Arc::new(bytes);
+        let renderer = Arc::new(pdf::Deck::parse(bytes.clone())?);
+        let aspects = renderer.aspects();
         let layout = DeckLayout::new(&rows, &aspects, deck.slide_width)?;
         Ok(Self {
             dir,
-            pdf: Arc::new(bytes),
+            pdf: bytes,
+            renderer,
             layout,
             deck,
             title: page.title,
             saved_rows: rows,
             saved_ink: HashMap::new(),
         })
+    }
+
+    /// Both opening and Ctrl+0 use the layout saved with this page.
+    pub fn fit_width(&self) -> f64 {
+        self.layout.slide_w()
+            + if self.deck.mode == DeckMode::Right {
+                500.
+            } else {
+                2. * SLIDE_X
+            }
     }
 
     pub fn path(&self) -> &Path {
@@ -134,7 +195,7 @@ impl Session {
             let file = self.dir.load_row_ink(slide).map_err(|e| e.to_string())?;
             let top = self.layout.top(i);
             out.extend(file.strokes.iter().map(|s| from_store(s, top)));
-            self.saved_ink.insert(slide, file);
+            self.saved_ink.insert(slide, Arc::new(file));
         }
         Ok(out)
     }
@@ -164,7 +225,7 @@ impl Session {
             };
             let on_disk = self.saved_ink.get(&slide);
             let unchanged = match on_disk {
-                Some(saved) => *saved == file,
+                Some(saved) => **saved == file,
                 None => file.strokes.is_empty(),
             };
             if !unchanged {
@@ -182,6 +243,15 @@ impl Session {
         });
         SavePlan {
             dir: self.dir.clone(),
+            previous: ink
+                .iter()
+                .filter_map(|(slide, _)| self.saved_ink.get(slide).map(|old| (*slide, old.clone())))
+                .collect(),
+            previous_rows: if page.is_some() {
+                self.saved_rows.clone()
+            } else {
+                Vec::new()
+            },
             page,
             ink,
         }
@@ -197,6 +267,9 @@ impl Session {
         active_row: Option<usize>,
         strokes: impl FnOnce() -> Vec<InkStroke>,
     ) -> (Vec<Shift>, Option<usize>) {
+        if self.deck.mode == DeckMode::Annotate {
+            return (Vec::new(), self.layout.owner_row(y));
+        }
         // The ink is only fetched if a tidy or a growth needs it, and once.
         let provider = std::cell::Cell::new(Some(strokes));
         let ink = std::cell::OnceCell::new();
@@ -207,7 +280,10 @@ impl Session {
         let mut shifts = Vec::new();
         let row = self.layout.owner_row(y);
         if let (Some(prev), Some(row)) = (active_row, row) {
-            if prev != row {
+            if prev != row
+                && self.layout.row(prev).extra_height - self.layout.row(prev).reserved
+                    >= crate::layout::GROWTH_STEP
+            {
                 let lowest = lowest_ink_in_row(&self.layout, prev, all());
                 shifts.extend(self.layout.tidy(prev, lowest));
             }
@@ -240,7 +316,7 @@ impl Session {
     /// Record that `plan` reached the disk.
     pub fn mark_saved(&mut self, plan: &SavePlan) {
         for (slide, file) in &plan.ink {
-            self.saved_ink.insert(*slide, file.clone());
+            self.saved_ink.insert(*slide, Arc::new(file.clone()));
         }
         if let Some(PageFile {
             body: PageBody::Deck { rows, .. },
@@ -260,7 +336,11 @@ fn shifted_y(y: f64, shifts: &[Shift]) -> f64 {
 }
 
 /// Lowest ink of row `i`, relative to its top, among strokes that start in it.
-fn lowest_ink_in_row(layout: &DeckLayout, i: usize, strokes: &[InkStroke]) -> Option<f64> {
+pub(crate) fn lowest_ink_in_row(
+    layout: &DeckLayout,
+    i: usize,
+    strokes: &[InkStroke],
+) -> Option<f64> {
     let top = layout.top(i);
     strokes
         .iter()
@@ -275,7 +355,7 @@ fn lowest_ink_in_row(layout: &DeckLayout, i: usize, strokes: &[InkStroke]) -> Op
 
 /// How far down the ink that starts above `edge` reaches, stroke width
 /// included (generously: the engine's bounds grow with pressure).
-fn lowest_reach_above(strokes: &[InkStroke], edge: f64) -> f64 {
+pub(crate) fn lowest_reach_above(strokes: &[InkStroke], edge: f64) -> f64 {
     strokes
         .iter()
         .filter(|s| s.points.first().is_some_and(|p| p[1] < edge))
@@ -291,23 +371,37 @@ fn round3(v: f64) -> f64 {
 
 fn to_store(s: &InkStroke, top: f64) -> Stroke {
     Stroke {
+        text: s.text.clone(),
         tool: match s.tool {
             InkTool::Pen => StrokeTool::Pen,
             InkTool::Highlighter => StrokeTool::Highlighter,
         },
         colour: s.colour,
         width: s.width,
-        // rnote's elements carry no timestamps yet, so `t` is 0 for now.
         points: s
             .points
             .iter()
-            .map(|p| [p[0], p[1] - top, p[2], 0.0])
+            .enumerate()
+            .map(|(i, p)| {
+                [
+                    p[0],
+                    p[1] - top,
+                    p[2],
+                    s.times.get(i).copied().unwrap_or(0.),
+                ]
+            })
             .collect(),
     }
 }
 
-fn from_store(s: &Stroke, top: f64) -> InkStroke {
+pub(crate) fn from_store(s: &Stroke, top: f64) -> InkStroke {
     InkStroke {
+        text: s.text.clone(),
+        times: if s.points.iter().any(|p| p[3] != 0.) {
+            s.points.iter().map(|p| p[3]).collect()
+        } else {
+            Vec::new()
+        },
         tool: match s.tool {
             StrokeTool::Pen => InkTool::Pen,
             StrokeTool::Highlighter => InkTool::Highlighter,
@@ -334,6 +428,8 @@ mod tests {
 
     fn stroke_at(x: f64, y: f64) -> InkStroke {
         InkStroke {
+            text: None,
+            times: Vec::new(),
             tool: InkTool::Pen,
             colour: [0.0, 0.0, 0.0, 1.0],
             width: 2.0,

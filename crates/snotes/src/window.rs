@@ -4,10 +4,12 @@
 use crate::canvas::Canvas;
 use crate::library::Library;
 use crate::sidebar::Sidebar;
-use crate::state::Appearance;
+use crate::state::{self, Appearance};
 use crate::toolbar::{self, Header};
 use adw::prelude::*;
-use gtk4::{glib, pango};
+use gtk4::{gio, glib, pango};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// Below this window width the pen presets and colour dots fold into one
@@ -27,6 +29,7 @@ pub struct Parts {
     pub canvas: Canvas,
     pub sidebar: Sidebar,
     split: adw::OverlaySplitView,
+    pub notes: adw::OverlaySplitView,
     header: Rc<Header>,
 }
 
@@ -42,13 +45,28 @@ fn scheme(appearance: Appearance) -> adw::ColorScheme {
 pub fn assemble(lib: Library) -> Parts {
     crate::load_style();
     let canvas = Canvas::new();
+    canvas.set_focusable(true);
     canvas.set_hexpand(true);
     canvas.set_vexpand(true);
     let toasts = adw::ToastOverlay::new();
+    let root = lib.root().to_path_buf();
     let sidebar = Sidebar::new(lib, &canvas, &toasts);
+    toasts.insert_action_group(
+        "obsidian",
+        Some(&obsidian_actions(root.clone(), &canvas, &sidebar)),
+    );
 
     let style = adw::StyleManager::default();
     style.set_color_scheme(scheme(sidebar.appearance()));
+    let theme = |root: &adw::ToastOverlay, dark| {
+        if dark {
+            root.add_css_class("midnight");
+        } else {
+            root.remove_css_class("midnight");
+        }
+    };
+    toasts.add_css_class("snotes");
+    theme(&toasts, style.is_dark());
     canvas.set_dark(style.is_dark());
     canvas.set_pointer_draw(sidebar.pointer_draw());
 
@@ -61,11 +79,11 @@ pub fn assemble(lib: Library) -> Parts {
         let canvas = canvas.clone();
         move |on: bool| {
             canvas.set_transcribe(on);
-            if on && !crate::transcribe::key_is_set() && !key_warned.replace(true) {
-                sidebar.toast(
-                    "Handwriting is not transcribed: OPENROUTER_API_KEY is not set. \
-                     Set it in the environment and restart SnoteS.",
-                );
+            if on && !key_warned.get() {
+                if let Some(e) = crate::transcribe::configuration_error() {
+                    key_warned.set(true);
+                    sidebar.toast(&e);
+                }
             }
         }
     });
@@ -135,7 +153,10 @@ pub fn assemble(lib: Library) -> Parts {
         canvas,
         #[weak]
         header,
+        #[weak]
+        toasts,
         move |style| {
+            theme(&toasts, style.is_dark());
             canvas.set_dark(style.is_dark());
             header.set_dark(style.is_dark());
         }
@@ -160,6 +181,8 @@ pub fn assemble(lib: Library) -> Parts {
     ));
 
     let over = gtk4::Overlay::new();
+    over.add_css_class("paper-frame");
+    over.set_overflow(gtk4::Overflow::Hidden);
     over.set_child(Some(&canvas));
     over.add_overlay(&status);
     over.add_overlay(&zoom_pill(&canvas));
@@ -169,8 +192,31 @@ pub fn assemble(lib: Library) -> Parts {
     ));
 
     let content = adw::ToolbarView::new();
+    let strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+    strip.add_css_class("tab-strip");
+    strip.append(&sidebar.tabs());
+    let import = gtk4::Button::from_icon_name("document-open-symbolic");
+    import.add_css_class("flat");
+    import.set_tooltip_text(Some("Import a lecture PDF (Ctrl+O)"));
+    import.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |button| toolbar::choose_pdf(button, canvas.clone())
+    ));
+    let text = gtk4::Button::with_label("T");
+    text.add_css_class("flat");
+    text.set_tooltip_text(Some("Add or edit a text box (T)"));
+    text.connect_clicked(glib::clone!(
+        #[weak]
+        canvas,
+        move |_| canvas.text_box()
+    ));
+    strip.append(&text);
+    strip.append(&import);
     content.add_top_bar(&header.bar);
-    content.set_content(Some(&over));
+    content.add_top_bar(&strip);
+    let notes = crate::panel::build(&canvas, root, &strip, &over);
+    content.set_content(Some(&notes));
 
     let split = adw::OverlaySplitView::new();
     split.set_sidebar(Some(sidebar.widget()));
@@ -199,6 +245,7 @@ pub fn assemble(lib: Library) -> Parts {
         canvas,
         sidebar,
         split,
+        notes,
         header,
     }
 }
@@ -231,12 +278,183 @@ impl Parts {
         let overlay = narrower(OVERLAY_BELOW);
         fold(&overlay);
         overlay.add_setter(&self.split, "collapsed", Some(&true.to_value()));
-        vec![compact, overlay]
+        let narrow_notes = narrower(1100.);
+        fold(&narrow_notes);
+        for bp in [&narrow_notes, &overlay] {
+            bp.add_setter(&self.notes, "collapsed", Some(&true.to_value()));
+        }
+        vec![compact, narrow_notes, overlay]
     }
 
     pub fn toggle_sidebar(&self) {
         self.split.set_show_sidebar(!self.split.shows_sidebar());
     }
+}
+
+/// What an Obsidian menu entry exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObsidianScope {
+    /// The open page.
+    Page,
+    /// Every page of the notebook picked in the sidebar.
+    Notebook,
+}
+
+/// The main menu's Obsidian entries: `obsidian.page`, `obsidian.notebook`
+/// and `obsidian.choose`. Without a vault folder (or when it is gone) the
+/// export first asks for one and remembers it for this machine.
+fn obsidian_actions(root: PathBuf, canvas: &Canvas, sidebar: &Sidebar) -> gio::SimpleActionGroup {
+    let settings_path = state::export_settings_path();
+    let vault = Rc::new(RefCell::new(
+        state::load_export_settings(&settings_path).obsidian_vault,
+    ));
+    let group = gio::SimpleActionGroup::new();
+    let entries = [
+        ("page", Some(ObsidianScope::Page)),
+        ("notebook", Some(ObsidianScope::Notebook)),
+        ("choose", None),
+    ];
+    for (name, scope) in entries {
+        let action = gio::SimpleAction::new(name, None);
+        let (root, vault, sidebar) = (root.clone(), vault.clone(), sidebar.clone());
+        let settings_path = settings_path.clone();
+        action.connect_activate(glib::clone!(
+            #[weak]
+            canvas,
+            move |_, _| {
+                if scope.is_some() && !canvas.save_blocking() {
+                    return;
+                }
+                let page = canvas.page_path();
+                if scope == Some(ObsidianScope::Page) && page.is_none() {
+                    sidebar.toast("Nothing to export: open a page first");
+                    return;
+                }
+                let export = {
+                    let (root, sidebar) = (root.clone(), sidebar.clone());
+                    move |vault: PathBuf| {
+                        if let Some(scope) = scope {
+                            export_to_obsidian(
+                                scope,
+                                vault,
+                                root.clone(),
+                                page.clone(),
+                                sidebar.clone(),
+                            );
+                        }
+                    }
+                };
+                let known = vault.borrow().clone().filter(|v| v.is_dir());
+                match known {
+                    Some(v) if scope.is_some() => export(v),
+                    _ => {
+                        let (vault, sidebar, settings_path) =
+                            (vault.clone(), sidebar.clone(), settings_path.clone());
+                        choose_vault(&canvas, known, move |chosen| {
+                            *vault.borrow_mut() = Some(chosen.clone());
+                            let settings = state::ExportSettings {
+                                obsidian_vault: Some(chosen.clone()),
+                                ..state::ExportSettings::default()
+                            };
+                            if let Err(e) = state::save_export_settings(&settings_path, &settings) {
+                                sidebar.toast(&format!("Cannot remember the vault folder: {e}"));
+                            }
+                            if scope.is_none() {
+                                sidebar.toast(&format!(
+                                    "Notes will be exported to {}",
+                                    chosen.join(crate::obsidian::VAULT_DIR).display()
+                                ));
+                            }
+                            export(chosen);
+                        });
+                    }
+                }
+            }
+        ));
+        group.add_action(&action);
+    }
+    group
+}
+
+/// Ask for the Obsidian vault folder.
+fn choose_vault(
+    near: &impl IsA<gtk4::Widget>,
+    current: Option<PathBuf>,
+    then: impl Fn(PathBuf) + 'static,
+) {
+    let dialog = gtk4::FileDialog::new();
+    dialog.set_title("Choose your Obsidian vault folder");
+    if let Some(dir) = current {
+        dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
+    }
+    let window = near.root().and_downcast::<gtk4::Window>();
+    dialog.select_folder(window.as_ref(), gio::Cancellable::NONE, move |result| {
+        if let Some(path) = result.ok().and_then(|f| f.path()) {
+            then(path);
+        }
+    });
+}
+
+/// Write the notes on a worker and say how it went in a toast.
+fn export_to_obsidian(
+    scope: ObsidianScope,
+    vault: PathBuf,
+    root: PathBuf,
+    page: Option<PathBuf>,
+    sidebar: Sidebar,
+) {
+    glib::spawn_future_local(async move {
+        let result = gio::spawn_blocking(move || -> Result<String, String> {
+            match scope {
+                ObsidianScope::Page => {
+                    let page = page.ok_or("Nothing to export: open a page first")?;
+                    crate::obsidian::export_page(&page, &vault)?;
+                    Ok("Exported to Obsidian".to_string())
+                }
+                ObsidianScope::Notebook => {
+                    let notebook = current_notebook(&root, page.as_deref())
+                        .ok_or("Pick a notebook in the sidebar first")?;
+                    let report = crate::obsidian::export_notebook(&notebook, &vault)?;
+                    let pages = match report.written {
+                        1 => "1 page".to_string(),
+                        n => format!("{n} pages"),
+                    };
+                    Ok(if report.failed.is_empty() {
+                        format!("Exported {pages} to Obsidian")
+                    } else {
+                        format!(
+                            "Exported {pages} to Obsidian; {} failed: {}",
+                            report.failed.len(),
+                            report.failed.join("; ")
+                        )
+                    })
+                }
+            }
+        })
+        .await;
+        sidebar.toast(&match result {
+            Ok(Ok(message)) => message,
+            Ok(Err(e)) => format!("Obsidian export failed: {e}"),
+            Err(_) => "Obsidian export failed: internal error".into(),
+        });
+    });
+}
+
+/// The notebook picked in the sidebar (it keeps that in the UI state), else
+/// the open page's notebook. Reads files: call it on a worker.
+fn current_notebook(root: &Path, page: Option<&Path>) -> Option<PathBuf> {
+    let is_notebook = |p: &Path| p.join("notebook.json").is_file();
+    state::load(&state::state_path())
+        .notebook
+        .filter(|id| crate::store::is_valid_id(id))
+        .map(|id| root.join(id))
+        .filter(|p| is_notebook(p))
+        .or_else(|| {
+            page.and_then(Path::parent)
+                .and_then(Path::parent)
+                .filter(|p| is_notebook(p))
+                .map(Path::to_path_buf)
+        })
 }
 
 /// Zoom out, fit to width and zoom in, floating over the page's corner.
@@ -307,6 +525,20 @@ pub fn build(app: &adw::Application, lib: Library) -> (adw::ApplicationWindow, R
                 .is_some_and(|f| f.is::<gtk4::Text>() || f.is::<gtk4::TextView>());
             let ink = canvas.has_ink_selection();
             match key {
+                Key::j | Key::J if ctrl => {
+                    parts.notes.set_show_sidebar(!parts.notes.shows_sidebar())
+                }
+                Key::k | Key::K if ctrl => {
+                    parts.split.set_show_sidebar(true);
+                    parts.sidebar.focus_search();
+                }
+                Key::n | Key::N if ctrl => canvas.new_exercise_page(),
+                Key::o | Key::O if ctrl => toolbar::choose_pdf(canvas, canvas.clone()),
+                _ if typing => return glib::Propagation::Proceed,
+                Key::t | Key::T if !ctrl => canvas.text_box(),
+                Key::_1 | Key::_2 | Key::_3 | Key::_4 if !ctrl => {
+                    (parts.header.preset)(key.to_unicode().unwrap() as usize - '1' as usize);
+                }
                 Key::b | Key::B if ctrl => parts.toggle_sidebar(),
                 Key::v | Key::V if ctrl && !typing => canvas.paste(true),
                 Key::c | Key::C if ctrl && !typing && ink => canvas.copy_ink_selection(false),
@@ -329,8 +561,14 @@ pub fn build(app: &adw::Application, lib: Library) -> (adw::ApplicationWindow, R
     window.connect_close_request({
         let parts = parts.clone();
         move |_| {
-            parts.canvas.save_blocking();
-            glib::Propagation::Proceed
+            if parts.canvas.save_blocking() {
+                glib::Propagation::Proceed
+            } else {
+                parts
+                    .sidebar
+                    .toast("Could not save. Your page is still open. Check the disk and retry.");
+                glib::Propagation::Stop
+            }
         }
     });
     (window, parts)

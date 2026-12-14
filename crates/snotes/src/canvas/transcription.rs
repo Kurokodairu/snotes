@@ -5,7 +5,7 @@
 //! after the next change.
 
 use super::Canvas;
-use crate::transcribe::{self, Curl, OpenRouter};
+use crate::transcribe;
 use crate::transcript::{self, Outcome, IDLE_DELAY};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -24,7 +24,7 @@ impl Canvas {
     }
 
     fn transcription_wanted(&self) -> bool {
-        self.imp().transcribe_on.get() && transcribe::key_is_set()
+        self.imp().transcribe_on.get() && transcribe::configuration_error().is_none()
     }
 
     /// The page was saved: transcribe it once the pen has rested.
@@ -54,7 +54,7 @@ impl Canvas {
 
     /// Save the page that is being left; if it changed since its last run
     /// (a run was waiting, or edits were not saved yet), transcribe it now.
-    pub(super) fn leave_page(&self) {
+    pub(super) fn leave_page(&self) -> bool {
         let imp = self.imp();
         let waiting = imp.transcribe_timer.borrow_mut().take().map(|(id, page)| {
             id.remove();
@@ -63,12 +63,15 @@ impl Canvas {
         let unsaved = (imp.dirty.get() || imp.saving.get())
             .then(|| self.page_path())
             .flatten();
-        self.save_blocking();
+        if !self.save_blocking() {
+            return false;
+        }
         if let Some(page) = waiting.or(unsaved) {
             if self.transcription_wanted() {
                 self.transcribe(page);
             }
         }
+        true
     }
 
     /// Start a run for `page`, or have the running one go once more.
@@ -87,9 +90,9 @@ impl Canvas {
         glib::spawn_future_local(async move {
             let job = page.clone();
             let result = gio::spawn_blocking(move || {
-                let t = OpenRouter::from_env(Curl, &transcript::model());
+                let t = transcribe::configured(&transcript::model());
                 let mut first_error = None;
-                let report = transcript::run_page(&job, &t, &mut |block, outcome| {
+                let report = transcript::run_page(&job, t.as_ref(), &mut |block, outcome| {
                     if let Outcome::Failed(e) = outcome {
                         first_error.get_or_insert_with(|| format!("{}: {e}", block.key.heading()));
                     }
@@ -110,6 +113,8 @@ impl Canvas {
             }
             let Some(obj) = obj.upgrade() else { return };
             let imp = obj.imp();
+            imp.transcript_revision
+                .set(imp.transcript_revision.get().wrapping_add(1));
             let again = imp.transcribe_queue.borrow_mut().finished(&page);
             if again {
                 if obj.transcription_wanted() {

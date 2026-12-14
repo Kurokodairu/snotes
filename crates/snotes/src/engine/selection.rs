@@ -51,7 +51,7 @@ fn parse_strokes(bytes: &[u8]) -> Option<Vec<Stroke>> {
         .map(|s| (**s).clone())
         .filter(|s| !is_anchor(s))
         .collect();
-    (!strokes.is_empty()).then_some(strokes)
+    (!strokes.is_empty() && strokes.iter().all(super::ink::supported)).then_some(strokes)
 }
 
 /// Union of the strokes' bounds as (min x, min y, max x, max y).
@@ -97,6 +97,49 @@ fn layer_of(stroke: &Stroke) -> Option<StrokeLayer> {
 }
 
 impl InkEngine {
+    /// Insert a plain text stroke. Using the same engine path as a paste
+    /// keeps selection, history, row growth and clipboard handling shared.
+    pub fn insert_text(
+        &mut self,
+        content: String,
+        at: (f64, f64),
+        size: f64,
+        colour: Rgba,
+    ) -> Update {
+        let mut t = rnote_engine::strokes::TextStroke {
+            text: content,
+            ..Default::default()
+        };
+        t.text_style.font_family = "sans-serif".into();
+        t.text_style.font_size = size;
+        t.text_style.color = colour.into();
+        t.text_style.set_max_width(Some(360.));
+        t.translate(nalgebra::vector![at.0.max(0.), at.1.max(0.)]);
+        let flags = self.insert_selected(vec![Stroke::TextStroke(t)]);
+        self.finish_action(flags)
+    }
+
+    pub fn selected_text(bytes: &[u8]) -> Option<(String, f64)> {
+        let strokes = parse_strokes(bytes)?;
+        if let [Stroke::TextStroke(t)] = strokes.as_slice() {
+            Some((t.text.clone(), t.text_style.font_size))
+        } else {
+            None
+        }
+    }
+
+    pub fn edit_text(&mut self, bytes: &[u8], content: &str, size: f64) -> Update {
+        if Self::selected_text(bytes).is_none() {
+            return Update::default();
+        }
+        self.replace_selection(bytes, |s| {
+            if let Stroke::TextStroke(t) = s {
+                t.text = content.into();
+                t.text_style.font_size = size;
+            }
+        })
+    }
+
     /// Something is selected.
     pub fn has_selection(&self) -> bool {
         !self.inner.nothing_selected()
@@ -242,6 +285,9 @@ impl InkEngine {
     /// steps (see [`InkEngine::set_selection_width`]).
     pub fn recolour_selection_keeping_highlights(&mut self, bytes: &[u8], colour: Rgba) -> Update {
         self.replace_selection(bytes, |stroke| {
+            if let Stroke::TextStroke(t) = stroke {
+                t.text_style.color = colour.into();
+            }
             let translucent = layer_of(stroke).is_some();
             if let Some(style) = stroke_style(stroke) {
                 let alpha = if translucent {
@@ -377,6 +423,8 @@ impl InkEngine {
         self.replace_selection(bytes, |stroke| {
             if let Some(style) = stroke_style(stroke) {
                 style.set_stroke_width(style.stroke_width() * factor);
+            } else if let Stroke::TextStroke(t) = stroke {
+                t.text_style.font_size = (t.text_style.font_size * factor).clamp(1., 512.);
             }
         })
     }
@@ -507,6 +555,45 @@ mod tests {
         line(&mut e, (130.0, 130.0), (250.0, 150.0));
         line(&mut e, (400.0, 330.0), (480.0, 380.0));
         e
+    }
+
+    #[test]
+    fn typed_text_is_selectable_editable_and_survives_storage() {
+        let mut e = active();
+        let result = e.insert_text("Måling π".into(), (120., 130.), 20., Rgba(0., 0., 0., 1.));
+        assert!(result.modified && e.has_selection());
+        let bytes = block_on(e.selection_content()).unwrap();
+        assert_eq!(
+            InkEngine::selected_text(&bytes).unwrap(),
+            ("Måling π".into(), 20.)
+        );
+        assert!(e.edit_text(&bytes, "Måling π = 3.14", 24.).modified);
+        let (strokes, skipped) = e.export_strokes();
+        assert_eq!(skipped, 0);
+        assert_eq!(strokes[0].text.as_ref().unwrap().content, "Måling π = 3.14");
+        let tmp = tempfile::tempdir().unwrap();
+        let session = crate::free::FreeSession::create(tmp.path(), None).unwrap();
+        session.plan_save(&strokes).run().unwrap();
+        let boxes = crate::typed::read(
+            tmp.path(),
+            &crate::store::PageDir::new(tmp.path())
+                .load_page()
+                .unwrap()
+                .body,
+        );
+        assert_eq!(boxes[0].content, "Måling π = 3.14");
+        assert!(boxes[0].bbox.2 > 10.);
+        let back = crate::free::FreeSession::open(tmp.path())
+            .unwrap()
+            .load_strokes()
+            .unwrap();
+        let mut reload = active();
+        reload.import_strokes(&back, &[0.]);
+        assert_eq!(reload.export_strokes().0[0].text, strokes[0].text);
+        let png = crate::export::render_ink_png(&back, (100., 100., 440., 100.), 1.).unwrap();
+        assert!(png.len() > 500);
+        e.undo(Instant::now());
+        assert!(e.export_strokes().0.is_empty());
     }
 
     #[test]

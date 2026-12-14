@@ -3,14 +3,13 @@
 
 use super::{imp, Canvas, PenState};
 use crate::engine::ink::InkStroke;
-use crate::export::{export_free_pdf, FreeImage};
+use crate::export::{export_free_pdf, FreeImage, FreeSource};
 use crate::free::FreeSession;
-use crate::store::Object;
+use crate::store::{Object, ObjectKind};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use gtk4::{gdk, glib, graphene, gsk};
+use gtk4::{gdk, gio, glib, graphene, gsk};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
 /// Where a pasted image lands, from the page's left edge.
@@ -20,20 +19,8 @@ const PASTE_Y: f64 = 24.0;
 
 type ExportJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
-/// An image to export: its object, its bytes if not saved yet, its file.
-type ImageSource = (Object, Option<Arc<Vec<u8>>>, PathBuf);
-
 impl Canvas {
-    pub(super) fn open_free(&self, mut free: FreeSession) {
-        // Flush the page that is being left.
-        self.leave_page();
-        let strokes = match free.load_strokes() {
-            Ok(s) => s,
-            Err(e) => {
-                self.status(&format!("Could not read ink: {e}"));
-                return;
-            }
-        };
+    pub(super) fn open_free(&self, free: FreeSession, strokes: Vec<InkStroke>) {
         let imp = self.imp();
         let update = {
             let mut engine = imp.engine.borrow_mut();
@@ -44,6 +31,7 @@ impl Canvas {
         imp.slides.borrow_mut().clear();
         imp.slide_requested.borrow_mut().clear();
         imp.image_textures.borrow_mut().clear();
+        imp.image_requested.borrow_mut().clear();
         imp.generation.set(imp.generation.get() + 1);
         imp.active_row.set(None);
         imp.dirty.set(false);
@@ -81,11 +69,15 @@ impl Canvas {
             .then(|| self.imp().last_pointer.get())
             .flatten()
             .map(|(wx, wy)| self.to_page(wx, wy));
+        let generation = self.imp().generation.get();
         let clipboard = self.clipboard();
         let obj = self.downgrade();
         glib::spawn_future_local(async move {
             let result = clipboard.read_texture_future().await;
             let Some(obj) = obj.upgrade() else { return };
+            if obj.imp().generation.get() != generation {
+                return;
+            }
             match result {
                 Ok(Some(texture)) => obj.place_texture(&texture, at),
                 Ok(None) => obj.status("There is no image on the clipboard"),
@@ -110,20 +102,13 @@ impl Canvas {
             let mut free = imp.free.borrow_mut();
             let Some(free) = free.as_mut() else { return };
             free.add_image(&png, w.unsigned_abs(), h.unsigned_abs(), x, y)
-                .map(|id| {
-                    let asset = free
-                        .objects()
-                        .iter()
-                        .find(|o| o.id == id)
-                        .map(|o| o.asset.clone());
-                    (id, asset)
-                })
         };
         match placed {
-            Ok((id, Some(asset))) => {
+            Ok(id) => {
                 imp.image_textures
                     .borrow_mut()
-                    .insert(asset, texture.clone());
+                    .insert(id.clone(), texture.clone());
+                imp.image_requested.borrow_mut().insert(id.clone(), 1.);
                 *imp.selected.borrow_mut() = Some(id);
                 self.commit_images();
                 // Show the Image tool, so the next drag moves what was pasted.
@@ -132,7 +117,6 @@ impl Canvas {
                 }
                 self.status("Pasted. Drag to move it, Delete removes it");
             }
-            Ok((_, None)) => {}
             Err(e) => self.status(&format!("Could not paste: {e}")),
         }
     }
@@ -233,23 +217,24 @@ impl Canvas {
     ) -> Option<ExportJob> {
         let free = self.imp().free.borrow();
         let free = free.as_ref()?;
-        let sources: Vec<ImageSource> = free
+        let images: Vec<FreeImage> = free
             .objects()
             .iter()
-            .map(|o| (o.clone(), free.pending_asset(o), free.asset_path(o)))
+            .map(|o| {
+                let source = if let Some(deck) = free.pdf_for(o) {
+                    FreeSource::Pdf(deck)
+                } else if let Some(png) = free.pending_asset(o) {
+                    FreeSource::Png(png)
+                } else {
+                    FreeSource::File(free.asset_path(o))
+                };
+                FreeImage {
+                    object: o.clone(),
+                    source,
+                }
+            })
             .collect();
         Some(Box::new(move || {
-            let images = sources
-                .into_iter()
-                .map(|(object, pending, path)| {
-                    let png = match pending {
-                        Some(bytes) => bytes.as_ref().clone(),
-                        None => std::fs::read(&path)
-                            .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
-                    };
-                    Ok(FreeImage { object, png })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
             export_free_pdf(&images, &strokes, &dest, paper)
         }))
     }
@@ -286,36 +271,111 @@ impl imp::Canvas {
         snapshot.translate(&graphene::Point::new(-ox as f32, -oy as f32));
         snapshot.scale(zoom as f32, zoom as f32);
         let edge = look.edge;
+        let scale = super::slide_scale(zoom * f64::from(self.obj().scale_factor()));
+        let mut nearby = std::collections::HashSet::new();
         for o in free.objects() {
+            // Retain a little overscan while scrolling. Only visible objects
+            // compete with input and in-progress renders for worker slots.
+            let x = o.x * zoom - ox;
+            let y = o.y * zoom - oy;
+            let right = x + o.w * zoom;
+            let bottom = y + o.h * zoom;
+            if x > w + 128. || y > h + 128. || right < -128. || bottom < -128. {
+                continue;
+            }
+            nearby.insert(o.id.as_str());
+            if x > w || y > h || right < 0. || bottom < 0. {
+                continue;
+            }
             let bounds = rect(o.x, o.y, o.w, o.h);
-            snapshot.append_texture(&self.texture_for(free, o), &bounds);
+            match self.image_textures.borrow().get(&o.id) {
+                Some(texture) => snapshot.append_texture(texture, &bounds),
+                None => snapshot.append_color(&look.placeholder, &bounds),
+            }
+            self.request_object(free, o, scale);
+            let selected = self.selected.borrow().as_ref() == Some(&o.id);
+            let colour = if selected {
+                gdk::RGBA::new(0.6, 0.78, 1., 1.)
+            } else {
+                edge
+            };
             snapshot.append_border(
                 &gsk::RoundedRect::from_rect(bounds, 0.0),
-                &[1.0; 4],
-                &[edge; 4],
+                &[if selected { 2.5 / zoom as f32 } else { 1. }; 4],
+                &[colour; 4],
             );
         }
+        self.image_textures
+            .borrow_mut()
+            .retain(|id, _| nearby.contains(id.as_str()));
+        self.image_requested
+            .borrow_mut()
+            .retain(|id, _| nearby.contains(id.as_str()));
         snapshot.restore();
     }
 
-    /// The decoded image of an object, from memory or from the page folder.
-    fn texture_for(&self, free: &FreeSession, object: &Object) -> gdk::Texture {
-        if let Some(texture) = self.image_textures.borrow().get(&object.asset) {
-            return texture.clone();
+    /// File reads, PNG decode and PDF rendering all run off the GTK thread.
+    fn request_object(&self, free: &FreeSession, object: &Object, scale: f64) {
+        let pdf = object.kind == ObjectKind::PdfPage;
+        let scale = if pdf { scale } else { 1. };
+        if self.renders.get() >= 2
+            || self
+                .image_requested
+                .borrow()
+                .get(&object.id)
+                .is_some_and(|s| *s >= scale)
+        {
+            return;
         }
-        let loaded = match free.pending_asset(object) {
-            Some(bytes) => gdk::Texture::from_bytes(&glib::Bytes::from(bytes.as_slice())),
-            None => gdk::Texture::from_filename(free.asset_path(object)),
-        };
-        let texture = loaded.unwrap_or_else(|e| {
-            eprintln!("cannot read image {}: {e}", object.asset);
-            // A grey stand-in, so a broken file is not retried every frame.
-            let grey = glib::Bytes::from_owned(vec![200u8, 200, 205, 255]);
-            gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::R8g8b8a8, &grey, 4).upcast()
+        let id = object.id.clone();
+        self.image_requested.borrow_mut().insert(id.clone(), scale);
+        self.renders.set(self.renders.get() + 1);
+        let generation = self.generation.get();
+        let obj = self.obj().downgrade();
+        let path = free.asset_path(object);
+        let pending = free.pending_asset(object);
+        let deck = free.pdf_for(object);
+        let slide = object.slide.unwrap_or(1);
+        let width = object.w;
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || -> Result<gdk::Texture, String> {
+                if let Some(deck) = deck {
+                    let bitmap = deck.render(slide as usize - 1, width, scale)?;
+                    let bytes = glib::Bytes::from_owned(bitmap.rgba_premultiplied);
+                    return Ok(gdk::MemoryTexture::new(
+                        bitmap.pixel_width as i32,
+                        bitmap.pixel_height as i32,
+                        gdk::MemoryFormat::R8g8b8a8Premultiplied,
+                        &bytes,
+                        bitmap.pixel_width as usize * 4,
+                    )
+                    .upcast());
+                }
+                match pending {
+                    Some(bytes) => gdk::Texture::from_bytes(&glib::Bytes::from(bytes.as_slice())),
+                    None => gdk::Texture::from_filename(path),
+                }
+                .map_err(|e| e.to_string())
+            })
+            .await;
+            let Some(obj) = obj.upgrade() else {
+                return;
+            };
+            let imp = obj.imp();
+            imp.renders.set(imp.renders.get() - 1);
+            obj.queue_draw();
+            if imp.generation.get() != generation
+                || imp.image_requested.borrow().get(&id) != Some(&scale)
+            {
+                return;
+            }
+            match result {
+                Ok(Ok(texture)) => {
+                    imp.image_textures.borrow_mut().insert(id, texture);
+                }
+                Ok(Err(e)) => obj.status(&format!("Cannot read image: {e}")),
+                Err(_) => obj.status("Cannot read image"),
+            }
         });
-        self.image_textures
-            .borrow_mut()
-            .insert(object.asset.clone(), texture.clone());
-        texture
     }
 }

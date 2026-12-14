@@ -15,7 +15,7 @@ pkgrel=1
 pkgdesc='Handwriting notes with lecture PDF annotation, built on the Rnote ink engine'
 arch=('x86_64')
 license=('GPL-3.0-or-later')
-depends=(gtk4 libadwaita glib2 cairo pango graphene libxml2 alsa-lib)
+depends=(gtk4 libadwaita glib2 cairo pango graphene libxml2 alsa-lib sqlite curl)
 makedepends=(rust cargo clang pkgconf git)
 options=(!lto)
 

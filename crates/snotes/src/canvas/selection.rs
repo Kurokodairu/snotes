@@ -18,6 +18,109 @@ pub type Handler = Box<dyn Fn(Option<Bounds>)>;
 const READ_CHUNK: usize = 64 * 1024;
 
 impl Canvas {
+    pub fn text_box(&self) {
+        if !self.has_page() {
+            self.status("Open a page before adding text");
+            return;
+        }
+        if self.has_ink_selection() {
+            self.with_selection_content(|canvas, bytes| {
+                if let Some((content, size)) = crate::engine::InkEngine::selected_text(&bytes) {
+                    canvas.text_dialog(Some(bytes), &content, size);
+                } else {
+                    canvas
+                        .status("Select one text box to edit it, or press Escape to add a new one");
+                }
+            });
+        } else {
+            self.text_dialog(None, "", 22.);
+        }
+    }
+
+    fn text_dialog(&self, selected: Option<Vec<u8>>, original: &str, size: f64) {
+        use adw::prelude::*;
+        let dialog = adw::AlertDialog::new(
+            Some(if selected.is_some() {
+                "Edit text box"
+            } else {
+                "Add text box"
+            }),
+            None,
+        );
+        let form = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        let text = gtk4::TextView::builder()
+            .wrap_mode(gtk4::WrapMode::WordChar)
+            .top_margin(9)
+            .bottom_margin(9)
+            .left_margin(9)
+            .right_margin(9)
+            .build();
+        text.buffer().set_text(original);
+        let scrolled = gtk4::ScrolledWindow::builder()
+            .min_content_height(110)
+            .min_content_width(270)
+            .child(&text)
+            .build();
+        scrolled.add_css_class("card");
+        form.append(&scrolled);
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        row.append(&gtk4::Label::new(Some("Font size")));
+        let spin = gtk4::SpinButton::with_range(1., 512., 1.);
+        spin.set_value(size);
+        row.append(&spin);
+        form.append(&row);
+        dialog.set_extra_child(Some(&form));
+        dialog.set_focus(Some(&text));
+        dialog.add_responses(&[
+            ("cancel", "Cancel"),
+            ("ok", if selected.is_some() { "Save" } else { "Add" }),
+        ]);
+        dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+        dialog.set_close_response("cancel");
+        let imp = self.imp();
+        let (ox, oy, zoom) = imp.engine.borrow().view();
+        let (x, y) = imp.last_pointer.get().unwrap_or((40., 55.));
+        let at = ((ox + x) / zoom, (oy + y) / zoom);
+        let generation = imp.generation.get();
+        let canvas = self.clone();
+        dialog.connect_response(Some("ok"), move |_, _| {
+            if canvas.imp().generation.get() != generation {
+                return;
+            }
+            let buffer = text.buffer();
+            let content = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+            let content = content.trim();
+            if content.is_empty() {
+                return;
+            }
+            let size = spin.value();
+            let update = if let Some(bytes) = &selected {
+                canvas
+                    .imp()
+                    .engine
+                    .borrow_mut()
+                    .edit_text(bytes, content, size)
+            } else {
+                let colour = if canvas.is_dark() {
+                    Rgba(1., 1., 1., 1.)
+                } else {
+                    Rgba(0., 0., 0., 1.)
+                };
+                canvas
+                    .imp()
+                    .engine
+                    .borrow_mut()
+                    .insert_text(content.into(), at, size, colour)
+            };
+            if update.modified {
+                canvas.after_ink_action(update);
+            } else {
+                canvas.status("The selection changed. Select the box and try again.");
+            }
+        });
+        dialog.present(Some(self));
+    }
+
     /// Called with the selection's box (widget pixels) when it appears,
     /// moves or goes away, and with `None` while the pen is down (the
     /// selection is being dragged or something is being drawn).
@@ -169,7 +272,7 @@ impl Canvas {
         if update.modified {
             self.after_ink_action(update);
         } else {
-            self.status("Nothing to paste");
+            self.status("No supported strokes to paste. Use an image for rich content.");
         }
     }
 

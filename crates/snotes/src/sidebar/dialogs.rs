@@ -62,12 +62,14 @@ pub(super) fn ask_move(
             list.append(&row);
         }
         let paths: Vec<PathBuf> = targets.iter().map(|(_, p)| p.clone()).collect();
-        let close = dialog.clone();
+        let close = dialog.downgrade();
         list.connect_row_activated(move |_, row| {
             if let Some(path) = usize::try_from(row.index()).ok().and_then(|i| paths.get(i)) {
                 done(path.clone());
             }
-            close.close();
+            if let Some(dialog) = close.upgrade() {
+                dialog.close();
+            }
         });
         let scroll = gtk4::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk4::PolicyType::Never);
@@ -79,15 +81,15 @@ pub(super) fn ask_move(
     dialog.present(Some(parent));
 }
 
-/// Ask for a notebook colour. `done` gets the palette index, or `None` for
+/// Ask for a notebook or section colour. `done` gets the palette index, or `None` for
 /// the automatic colour.
 pub(super) fn ask_colour(
     parent: &impl IsA<gtk4::Widget>,
-    notebook: &str,
+    item: &str,
     current: u8,
     done: impl Fn(Option<u8>) + 'static,
 ) {
-    let heading = format!("Colour of “{notebook}”");
+    let heading = format!("Colour of “{item}”");
     let dialog = adw::AlertDialog::new(Some(&heading), None);
     dialog.add_responses(&[("cancel", "Cancel"), ("auto", "Automatic")]);
     dialog.set_close_response("cancel");
@@ -101,10 +103,12 @@ pub(super) fn ask_colour(
         if c == current {
             button.add_css_class("selected");
         }
-        let (done, close) = (done.clone(), dialog.clone());
+        let (done, close) = (done.clone(), dialog.downgrade());
         button.connect_clicked(move |_| {
             done(Some(c));
-            close.close();
+            if let Some(dialog) = close.upgrade() {
+                dialog.close();
+            }
         });
         row.append(&button);
     }

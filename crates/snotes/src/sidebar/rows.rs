@@ -1,7 +1,7 @@
 //! The navigator's rows: the notebook switcher's list, section headers, page
 //! rows and the "new" rows, with their menus and drag and drop.
 
-use super::{clear, colour_class, dialogs, dot, label, this_year, Action, Sidebar};
+use super::{clear, colour_class, dialogs, dot, label, lookup::BATCH, this_year, Action, Sidebar};
 use crate::canvas::Reveal;
 use crate::library::{short_date, Notebook, PageEntry, PageKind, Section, Snapshot};
 use crate::search::ContentHit;
@@ -212,40 +212,58 @@ impl Sidebar {
             found.add_css_class("dim-label");
             found.add_css_class("caption");
             push(plain_row(&found, "note-row"), RowKind::Other);
-            for h in hits {
+            let lookup = &self.inner.lookup;
+            let more_titles = hits.len() > lookup.titles.get();
+            for h in hits.into_iter().take(lookup.titles.get()) {
                 let nb = &snapshot.notebooks[h.notebook];
                 let sec = &nb.sections[h.section];
                 let page = &sec.pages[h.page];
                 let place = format!("{} › {}", nb.name, sec.name);
                 push(
-                    self.page_row(&snapshot, nb, sec, page, Some(&place)),
+                    self.page_row(nb, sec, page, Some(&place)),
                     RowKind::Page(page.path.clone()),
                 );
             }
-            let content = self.inner.content.borrow().clone();
-            let in_pages = match &content {
-                Some(index) => {
-                    let found = crate::search::search(index, &query);
-                    let heading = match found.len() {
-                        0 => "Nothing in slides or handwriting".to_string(),
-                        1 => "1 place in slides and handwriting".to_string(),
-                        n => format!("{n} places in slides and handwriting"),
-                    };
-                    (heading, found)
-                }
-                None => ("Searching slides and handwriting…".to_string(), Vec::new()),
-            };
-            let heading = label(&in_pages.0);
+            if more_titles {
+                let next = quiet_button("list-add-symbolic", "More pages");
+                let this = self.clone();
+                next.connect_clicked(move |_| {
+                    let count = &this.inner.lookup.titles;
+                    count.set(count.get() + BATCH);
+                    this.rebuild_list();
+                });
+                push(plain_row(&next, "note-row"), RowKind::Other);
+            }
+            let hits = lookup.hits.borrow();
+            let limit = lookup.results.get();
+            let heading = label(&match hits.as_ref().map(Vec::len) {
+                None => "Searching inside pages…".to_string(),
+                Some(0) => "No matches inside pages".to_string(),
+                Some(1) => "1 match inside pages".to_string(),
+                Some(n) if n > limit => format!("First {limit} matches inside pages"),
+                Some(n) => format!("{n} matches inside pages"),
+            });
             heading.add_css_class("dim-label");
             heading.add_css_class("caption");
             push(plain_row(&heading, "note-row"), RowKind::Other);
-            for hit in in_pages.1.into_iter().take(MAX_FOUND) {
+            for hit in hits.iter().flatten().take(limit) {
                 let reveal = match (hit.key, hit.bbox) {
                     (BlockKey::Row(n), bbox) => Reveal::Slide(n, bbox),
                     (BlockKey::Free(_), Some(bbox)) => Reveal::Ink(bbox),
                     (BlockKey::Free(_), None) => Reveal::Ink((0.0, 0.0, 0.0, 0.0)),
                 };
-                push(found_row(&hit), RowKind::Found(hit.page.clone(), reveal));
+                push(found_row(hit), RowKind::Found(hit.page.clone(), reveal));
+            }
+            if hits.as_ref().is_some_and(|h| h.len() > limit) {
+                let next = quiet_button("list-add-symbolic", "More matches");
+                let this = self.clone();
+                next.connect_clicked(move |button| {
+                    button.set_sensitive(false);
+                    let count = &this.inner.lookup.results;
+                    count.set(count.get() + BATCH);
+                    this.search_content();
+                });
+                push(plain_row(&next, "note-row"), RowKind::Other);
             }
             *self.inner.rows.borrow_mut() = kinds;
             return;
@@ -273,7 +291,7 @@ impl Sidebar {
             }
             for page in &sec.pages {
                 push(
-                    self.page_row(&snapshot, &nb, sec, page, None),
+                    self.page_row(&nb, sec, page, None),
                     RowKind::Page(page.path.clone()),
                 );
             }
@@ -316,6 +334,7 @@ impl Sidebar {
         });
         arrow.add_css_class("dim-label");
         content.append(&arrow);
+        content.append(&dot(Some(sec.colour)));
         let name = label(&warned(&sec.name, sec.damaged));
         name.set_hexpand(true);
         name.add_css_class("section-name");
@@ -327,13 +346,13 @@ impl Sidebar {
             content.append(&count);
         }
 
-        let (this, section) = (self.clone(), sec.clone());
+        let (this, path, name) = (self.clone(), sec.path.clone(), sec.name.clone());
         let rename: Action = Rc::new(move || {
-            let (this2, path) = (this.clone(), section.path.clone());
+            let (this2, path) = (this.clone(), path.clone());
             dialogs::ask_name(
                 &this.inner.root,
                 "Rename section",
-                &section.name,
+                &name,
                 "Rename",
                 move |name| {
                     let path = path.clone();
@@ -344,11 +363,30 @@ impl Sidebar {
                 },
             );
         });
+        let (this, path, name, current) =
+            (self.clone(), sec.path.clone(), sec.name.clone(), sec.colour);
+        let colour: Action = Rc::new(move || {
+            let (this2, path) = (this.clone(), path.clone());
+            dialogs::ask_colour(&this.inner.root, &name, current, move |colour| {
+                let path = path.clone();
+                this2.run(
+                    move |lib| lib.set_section_colour(&path, colour),
+                    "Could not change the colour",
+                );
+            });
+        });
         let (this, path) = (self.clone(), sec.path.clone());
         let delete: Action = Rc::new(move || this.delete(&path));
         let row = gtk4::ListBoxRow::new();
         row.add_css_class("section-row");
-        content.append(&self.row_menu(&row, vec![("Rename…", rename), ("Delete", delete)]));
+        content.append(&self.row_menu(
+            &row,
+            vec![
+                ("Rename…", rename),
+                ("Change colour…", colour),
+                ("Delete", delete),
+            ],
+        ));
         row.set_child(Some(&content));
         let id = drag_id(&["sec", &nb.id, &sec.id]);
         self.drag_source(&row, &id);
@@ -359,13 +397,19 @@ impl Sidebar {
     /// A page row. `place` ("Notebook › Section") is shown for search hits.
     fn page_row(
         &self,
-        snapshot: &Snapshot,
         nb: &Notebook,
         sec: &Section,
         page: &PageEntry,
         place: Option<&str>,
     ) -> gtk4::ListBoxRow {
         let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let icon = gtk4::Image::from_icon_name(if page.kind == PageKind::Deck {
+            "x-office-presentation-symbolic"
+        } else {
+            "text-x-generic-symbolic"
+        });
+        icon.add_css_class("page-icon");
+        content.append(&icon);
         let text = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
         text.set_hexpand(true);
         text.set_valign(gtk4::Align::Center);
@@ -396,18 +440,23 @@ impl Sidebar {
             );
         });
         // Every other section is a place the page can be moved to.
-        let targets: Vec<(String, PathBuf)> = snapshot
-            .notebooks
-            .iter()
-            .flat_map(|book| {
-                book.sections
-                    .iter()
-                    .filter(|s| s.path != sec.path)
-                    .map(move |s| (format!("{} › {}", book.name, s.name), s.path.clone()))
-            })
-            .collect();
+        let current_section = sec.path.clone();
         let (this, entry) = (self.clone(), page.clone());
         let move_to: Action = Rc::new(move || {
+            let targets: Vec<(String, PathBuf)> = this
+                .inner
+                .snapshot
+                .borrow()
+                .notebooks
+                .iter()
+                .flat_map(|book| {
+                    book.sections
+                        .iter()
+                        .filter(|s| s.path != current_section)
+                        .map(move |s| (format!("{} › {}", book.name, s.name), s.path.clone()))
+                })
+                .collect();
+
             let (this2, path) = (this.clone(), entry.path.clone());
             dialogs::ask_move(&this.inner.root, &entry.title, &targets, move |to| {
                 this2.move_page(&path, &to);
@@ -606,10 +655,6 @@ impl Sidebar {
         }
     }
 }
-
-/// A row that only holds `child`.
-/// Search hits inside pages shown at most; more words narrow them down.
-const MAX_FOUND: usize = 50;
 
 /// A search hit inside a page: its title, where on the page, and a snippet.
 fn found_row(hit: &ContentHit) -> gtk4::ListBoxRow {
