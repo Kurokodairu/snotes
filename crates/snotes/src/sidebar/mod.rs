@@ -864,11 +864,28 @@ mod screenshot {
         } else {
             window.clone().upcast()
         };
-        let (w, h) = (shown.width() as f32, shown.height() as f32);
+        // Background work (slide renders, the panel's slide-in) can leave the
+        // window between frames for a moment: try again until it draws.
         let paintable = gtk4::WidgetPaintable::new(Some(&shown));
-        let snapshot = gtk4::Snapshot::new();
-        paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
-        let node = snapshot.to_node().expect("something was drawn");
+        let mut node = None;
+        for _ in 0..30 {
+            let (w, h) = (f64::from(shown.width()), f64::from(shown.height()));
+            let snapshot = gtk4::Snapshot::new();
+            paintable.snapshot(&snapshot, w, h);
+            node = snapshot.to_node();
+            if node.is_some() {
+                break;
+            }
+            spin(100);
+        }
+        let node = node.unwrap_or_else(|| {
+            panic!(
+                "nothing was drawn ({}x{}, mapped {})",
+                shown.width(),
+                shown.height(),
+                shown.is_mapped()
+            )
+        });
         let renderer = window.native().unwrap().renderer().unwrap();
         renderer
             .render_texture(&node, None)
