@@ -1,6 +1,7 @@
 //! `page.json`: layout only. Deck pages list rows, free pages list objects.
 
 use super::{non_negative, positive, read_versioned, StoreError, SCHEMA};
+use crate::layout::{DeckMode, BELOW_MARGIN};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
@@ -33,6 +34,9 @@ pub struct DeckRef {
     /// this field existed used 520.
     #[serde(default = "legacy_slide_width")]
     pub slide_width: f64,
+    /// Schema 3. Older pages always fit a right margin.
+    #[serde(default)]
+    pub mode: DeckMode,
 }
 
 fn legacy_slide_width() -> f64 {
@@ -45,6 +49,9 @@ pub struct RowSpec {
     /// 1-based slide number in the deck.
     pub slide: u32,
     pub extra_height: f64,
+    /// User-reserved part of extra_height, not reclaimed by automatic tidy.
+    #[serde(default)]
+    pub reserved: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +61,9 @@ pub struct Object {
     pub kind: ObjectKind,
     /// Path inside the page folder, e.g. `assets/ab12.png`.
     pub asset: String,
+    /// One-based page of a shared imported PDF. Legacy objects default to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slide: Option<u32>,
     pub x: f64,
     pub y: f64,
     pub w: f64,
@@ -69,10 +79,16 @@ pub enum ObjectKind {
 
 impl PageFile {
     pub fn new_deck(deck: DeckRef) -> Self {
+        let reserved = if deck.mode == DeckMode::Below {
+            BELOW_MARGIN
+        } else {
+            0.
+        };
         let rows = (1..=deck.pages)
             .map(|slide| RowSpec {
                 slide,
-                extra_height: 0.0,
+                extra_height: reserved,
+                reserved,
             })
             .collect();
         Self {
@@ -102,6 +118,9 @@ impl PageFile {
         let bad = |msg: String| Err(StoreError::Invalid(msg));
         match &self.body {
             PageBody::Deck { deck, rows } => {
+                if !local_asset(&deck.file) || deck.mode == DeckMode::Canvas {
+                    return bad("invalid deck file or mode".into());
+                }
                 if !(deck.slide_width.is_finite() && (100.0..=4000.0).contains(&deck.slide_width)) {
                     return bad(format!("slide width {} is out of range", deck.slide_width));
                 }
@@ -116,6 +135,9 @@ impl PageFile {
                     if !seen.insert(row.slide) {
                         return bad(format!("slide {} appears in two rows", row.slide));
                     }
+                    if !non_negative(row.reserved) || row.reserved > row.extra_height {
+                        return bad(format!("row {} has invalid reserved height", row.slide));
+                    }
                     if !non_negative(row.extra_height) {
                         return bad(format!("row {} has negative extra_height", row.slide));
                     }
@@ -126,6 +148,12 @@ impl PageFile {
                 for o in objects {
                     if !seen.insert(o.id.as_str()) {
                         return bad(format!("duplicate object id {}", o.id));
+                    }
+                    if !local_asset(&o.asset)
+                        || o.slide == Some(0)
+                        || (o.kind == ObjectKind::Image && o.slide.is_some())
+                    {
+                        return bad(format!("invalid asset or slide for {}", o.id));
                     }
                     if !non_negative(o.x) {
                         return bad(format!("object {} is left of the page edge", o.id));
@@ -138,6 +166,13 @@ impl PageFile {
         }
         Ok(())
     }
+}
+
+fn local_asset(name: &str) -> bool {
+    !name.is_empty()
+        && Path::new(name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 pub(super) fn load(path: &Path) -> Result<PageFile, StoreError> {

@@ -9,7 +9,7 @@
 
 use crate::store::{
     clean_name, is_valid_id, ItemKind, LibraryFile, NotebookFile, PageBody, PageDir, SectionFile,
-    TrashNote, SCHEMA,
+    TrashNote, NOTEBOOK_COLOURS, SCHEMA,
 };
 use std::fmt::Display;
 use std::fs;
@@ -56,6 +56,7 @@ pub struct Section {
     pub id: String,
     pub name: String,
     pub path: PathBuf,
+    pub colour: u8,
     pub pages: Vec<PageEntry>,
     pub damaged: bool,
 }
@@ -65,6 +66,9 @@ pub struct Notebook {
     pub id: String,
     pub name: String,
     pub path: PathBuf,
+    /// Index into the notebook palette: the user's choice, else one derived
+    /// from the folder id.
+    pub colour: u8,
     pub sections: Vec<Section>,
     pub damaged: bool,
 }
@@ -199,14 +203,16 @@ fn list_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// The listed ids that exist, in the listed order, then the rest by name.
 fn in_order(mut found: Vec<(String, PathBuf)>, order: &[String]) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::with_capacity(found.len());
-    for id in order {
-        if let Some(i) = found.iter().position(|(f, _)| f == id) {
-            out.push(found.remove(i));
+    // Stable sort keeps the original alphabetical order for unlisted ids.
+    // Avoid searching and shifting the entire vector for every listed page.
+    if !order.is_empty() {
+        let mut positions = std::collections::HashMap::with_capacity(order.len());
+        for (index, id) in order.iter().enumerate() {
+            positions.entry(id).or_insert(index);
         }
+        found.sort_by_key(|(id, _)| positions.get(id).copied().unwrap_or(usize::MAX));
     }
-    out.extend(found);
-    out
+    found
 }
 
 /// `YYYY-MM-DD` at the start of a page id.
@@ -222,6 +228,29 @@ fn date_prefix(id: &str) -> Option<&str> {
         })
         && (b.len() == 10 || b[10] == b'-');
     shape.then(|| &id[..10])
+}
+
+/// `2026-10-14` as "14 Oct", with the year unless it is `this_year`. Anything
+/// that is not such a date comes back unchanged.
+pub fn short_date(date: &str, this_year: i32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = date.splitn(3, '-').map(str::parse::<u32>);
+    let (Some(Ok(year)), Some(Ok(month)), Some(Ok(day))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return date.to_string();
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return date.to_string();
+    }
+    let name = MONTHS[month as usize - 1];
+    if i64::from(year) == i64::from(this_year) {
+        format!("{day} {name}")
+    } else {
+        format!("{day} {name} {year}")
+    }
 }
 
 /// The folder id of a page without its date, as a stand-in title.
@@ -318,30 +347,40 @@ impl Library {
         Ok(true)
     }
 
-    /// Files Syncthing made when two machines changed the same file
-    /// (`name.sync-conflict-DATE-TIME-ID.ext`), anywhere below the library
-    /// except the trash. Sorted by path.
-    pub fn find_conflicts(&self) -> Vec<PathBuf> {
-        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    /// The same walk that finds Syncthing conflicts also visits the folders
+    /// that need monitoring. Include empty folders in case their metadata
+    /// arrives separately. Generated caches and symbolic links are skipped.
+    pub fn sync_paths(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        fn walk(dir: &Path, conflicts: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
             let Ok(entries) = fs::read_dir(dir) else {
                 return;
             };
-            for e in entries.filter_map(Result::ok) {
-                let path = e.path();
-                let name = e.file_name().to_string_lossy().into_owned();
-                if path.is_dir() {
-                    if name != TRASH_DIR && name != ".cache" {
-                        walk(&path, out);
+            dirs.push(dir.to_owned());
+            for entry in entries.filter_map(Result::ok) {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if kind.is_dir() {
+                    if name == TRASH_DIR {
+                        dirs.push(entry.path());
+                    } else if !name.starts_with('.') {
+                        walk(&entry.path(), conflicts, dirs);
                     }
-                } else if name.contains(".sync-conflict-") {
-                    out.push(path);
+                } else if kind.is_file() && name.contains(".sync-conflict-") {
+                    conflicts.push(entry.path());
                 }
             }
         }
-        let mut out = Vec::new();
-        walk(&self.root, &mut out);
-        out.sort();
-        out
+        let (mut conflicts, mut dirs) = (Vec::new(), Vec::new());
+        walk(&self.root, &mut conflicts, &mut dirs);
+        conflicts.sort();
+        (conflicts, dirs)
+    }
+
+    pub fn find_conflicts(&self) -> Vec<PathBuf> {
+        self.sync_paths().0
     }
 
     // ---- adopting existing folders ---------------------------------------
@@ -444,6 +483,30 @@ impl Library {
         let path = notebook.join(NOTEBOOK_JSON);
         let mut file = NotebookFile::load(&path).map_err(err)?;
         file.name = clean_name(name).map_err(err)?;
+        file.save(&path).map_err(err)
+    }
+
+    /// Choose a notebook's colour (an index into the palette), or `None` to
+    /// go back to the automatic one.
+    pub fn set_notebook_colour(&self, notebook: &Path, colour: Option<u8>) -> Result<(), String> {
+        self.check_notebook(notebook)?;
+        if colour.is_some_and(|c| c >= NOTEBOOK_COLOURS) {
+            return Err(format!("there is no colour {}", colour.unwrap_or(0)));
+        }
+        let path = notebook.join(NOTEBOOK_JSON);
+        let mut file = NotebookFile::load(&path).map_err(err)?;
+        file.colour = colour;
+        file.save(&path).map_err(err)
+    }
+
+    pub fn set_section_colour(&self, section: &Path, colour: Option<u8>) -> Result<(), String> {
+        self.check_section(section)?;
+        if let Some(c) = colour.filter(|&c| c >= NOTEBOOK_COLOURS) {
+            return Err(format!("there is no colour {c}"));
+        }
+        let path = section.join(SECTION_JSON);
+        let mut file = SectionFile::load(&path).map_err(err)?;
+        file.colour = colour;
         file.save(&path).map_err(err)
     }
 
@@ -727,11 +790,23 @@ fn remove_from_list(file: &Path, id: &str) {
     }
 }
 
+/// The palette colour a notebook gets when the user has not chosen one: the
+/// same for the same folder id.
+pub fn auto_colour(id: &str) -> u8 {
+    let hash = id
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    (hash % u32::from(NOTEBOOK_COLOURS)) as u8
+}
+
 fn scan_notebook(id: String, path: PathBuf) -> Notebook {
-    let (name, order, damaged) = match NotebookFile::load(&path.join(NOTEBOOK_JSON)) {
-        Ok(f) => (f.name, f.sections, false),
-        Err(_) => (id.clone(), Vec::new(), true),
+    let (name, order, chosen, damaged) = match NotebookFile::load(&path.join(NOTEBOOK_JSON)) {
+        Ok(f) => (f.name, f.sections, f.colour, false),
+        Err(_) => (id.clone(), Vec::new(), None, true),
     };
+    let colour = chosen
+        .filter(|c| *c < NOTEBOOK_COLOURS)
+        .unwrap_or_else(|| auto_colour(&id));
     let found: Vec<_> = list_dirs(&path)
         .into_iter()
         .filter(|(_, p)| p.join(SECTION_JSON).is_file())
@@ -744,20 +819,24 @@ fn scan_notebook(id: String, path: PathBuf) -> Notebook {
         id,
         name,
         path,
+        colour,
         damaged,
     }
 }
 
 fn scan_section(id: String, path: PathBuf) -> Section {
-    let (name, order, damaged) = match SectionFile::load(&path.join(SECTION_JSON)) {
-        Ok(f) => (f.name, f.pages, false),
-        Err(_) => (id.clone(), Vec::new(), true),
+    let (name, order, chosen, damaged) = match SectionFile::load(&path.join(SECTION_JSON)) {
+        Ok(f) => (f.name, f.pages, f.colour, false),
+        Err(_) => (id.clone(), Vec::new(), None, true),
     };
     let found: Vec<_> = list_dirs(&path)
         .into_iter()
         .filter(|(_, p)| p.join(PAGE_JSON).is_file())
         .collect();
     Section {
+        colour: chosen
+            .filter(|c| *c < NOTEBOOK_COLOURS)
+            .unwrap_or_else(|| auto_colour(&id)),
         pages: in_order(found, &order)
             .into_iter()
             .map(|(id, path)| scan_page(id, path))
@@ -1192,6 +1271,81 @@ mod tests {
             nb.is_dir() && lectures.is_dir() && p.is_dir(),
             "folders did not move"
         );
+    }
+
+    #[test]
+    fn a_section_colour_survives_renames_and_keeps_the_page_order() {
+        let l = lib();
+        let (_, lectures, _) = sample(&l);
+        let auto = auto_colour("lectures");
+        let chosen = (auto + 1) % NOTEBOOK_COLOURS;
+        for id in ["one", "two"] {
+            page(&lectures.join(id), Some(id));
+        }
+        l.lib
+            .reorder_pages(&lectures, &["two".into(), "one".into()])
+            .unwrap();
+        let colour = || l.lib.scan().notebooks[0].sections[1].colour;
+        assert_eq!(colour(), auto);
+        l.lib.set_section_colour(&lectures, Some(chosen)).unwrap();
+        l.lib.rename_section(&lectures, "Lecture notes").unwrap();
+        assert_eq!(colour(), chosen);
+        assert!(l
+            .lib
+            .set_section_colour(&lectures, Some(NOTEBOOK_COLOURS))
+            .is_err());
+        assert_eq!(colour(), chosen);
+        l.lib.set_section_colour(&lectures, None).unwrap();
+        assert_eq!(colour(), auto);
+        assert_eq!(page_ids(&l.lib.scan(), 0, 1), ["two", "one"]);
+    }
+
+    #[test]
+    fn a_notebook_colour_is_automatic_until_one_is_chosen() {
+        let l = lib();
+        let (nb, _, _) = sample(&l);
+        let id = l.lib.scan().notebooks[0].id.clone();
+        assert_eq!(l.lib.scan().notebooks[0].colour, auto_colour(&id));
+
+        let other = (auto_colour(&id) + 1) % NOTEBOOK_COLOURS;
+        l.lib.set_notebook_colour(&nb, Some(other)).unwrap();
+        let snap = l.lib.scan();
+        assert_eq!(snap.notebooks[0].colour, other);
+        assert!(
+            !snap.notebooks[0].sections.is_empty(),
+            "the order list survives"
+        );
+
+        l.lib.set_notebook_colour(&nb, None).unwrap();
+        assert_eq!(l.lib.scan().notebooks[0].colour, auto_colour(&id));
+        assert!(l
+            .lib
+            .set_notebook_colour(&nb, Some(NOTEBOOK_COLOURS))
+            .is_err());
+    }
+
+    #[test]
+    fn a_stored_colour_outside_the_palette_counts_as_automatic() {
+        let l = lib();
+        let (nb, _, _) = sample(&l);
+        let file = nb.join(NOTEBOOK_JSON);
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replacen('{', "{ \"colour\": 200,", 1)).unwrap();
+        let snap = l.lib.scan();
+        assert!(!snap.notebooks[0].damaged);
+        assert_eq!(snap.notebooks[0].colour, auto_colour(&snap.notebooks[0].id));
+    }
+
+    #[test]
+    fn short_dates_drop_the_year_when_it_is_this_year() {
+        assert_eq!(short_date("2026-10-14", 2026), "14 Oct");
+        assert_eq!(short_date("2025-01-03", 2026), "3 Jan 2025");
+        assert_eq!(
+            short_date("2026-13-40", 2026),
+            "2026-13-40",
+            "not a date: as is"
+        );
+        assert_eq!(short_date("soon", 2026), "soon");
     }
 
     #[test]

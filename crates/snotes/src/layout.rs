@@ -2,10 +2,29 @@
 //! growth in fixed steps, tidy-up of empty extra space. Pure, no GTK or engine.
 //! Row heights are derived, never stored: only `extra_height` is saved.
 
-// Wired into the canvas in the next step.
 #![allow(dead_code)]
 
 use crate::store::RowSpec;
+
+/// The import menu also offers a free page of movable slides. That choice
+/// produces ordinary free-page objects and is never stored on a deck.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeckMode {
+    #[default]
+    Right,
+    Below,
+    Annotate,
+    #[serde(skip)]
+    Canvas,
+}
+
+/// Initial writing space for the below-slide preset. Treated as an explicit
+/// reservation, so moving to the next slide does not automatically collapse it.
+pub const BELOW_MARGIN: f64 = 2.0 * GROWTH_STEP;
+
+/// Rnote's vertical space tool snaps smaller movements back to the origin.
+const MIN_SHIFT: f64 = 10.0;
 
 /// New pages draw slides this wide (document units). Each page stores its own
 /// width, so pages made with an older value keep their ink beside the slide.
@@ -30,6 +49,7 @@ pub struct RowGeom {
     /// Slide width / height.
     pub aspect: f64,
     pub extra_height: f64,
+    pub reserved: f64,
     /// Width the slide is drawn at.
     pub slide_w: f64,
 }
@@ -47,6 +67,8 @@ impl RowGeom {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeckLayout {
     rows: Vec<RowGeom>,
+    // One more entry than rows. Updated only on a layout change.
+    edges: Vec<f64>,
 }
 
 /// What a growth or tidy-up changed: shift everything at or below `at` by `delta`.
@@ -63,7 +85,7 @@ impl DeckLayout {
             .iter()
             .map(|r| {
                 let aspect = aspects
-                    .get(r.slide as usize - 1)
+                    .get(r.slide.checked_sub(1).ok_or("slide numbers start at 1")? as usize)
                     .copied()
                     .filter(|a| a.is_finite() && *a > 0.0)
                     .ok_or_else(|| format!("no usable size for slide {}", r.slide))?;
@@ -71,11 +93,31 @@ impl DeckLayout {
                     slide: r.slide,
                     aspect,
                     extra_height: r.extra_height,
+                    reserved: r.reserved,
                     slide_w,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(Self { rows })
+        let mut layout = Self {
+            rows,
+            edges: Vec::new(),
+        };
+        layout.rebuild_edges(0);
+        Ok(layout)
+    }
+
+    fn rebuild_edges(&mut self, from: usize) {
+        self.edges.resize(self.rows.len() + 1, 0.0);
+        for i in from..self.len() {
+            self.edges[i + 1] = self.edges[i] + self.rows[i].height();
+        }
+    }
+
+    /// Include both rows when a viewport edge touches their shared boundary.
+    pub fn visible(&self, top: f64, bottom: f64) -> std::ops::Range<usize> {
+        let first = self.edges[1..].partition_point(|&y| y < top);
+        let end = self.edges[..self.len()].partition_point(|&y| y <= bottom);
+        first..end.max(first)
     }
 
     pub fn len(&self) -> usize {
@@ -92,15 +134,15 @@ impl DeckLayout {
     }
 
     pub fn top(&self, i: usize) -> f64 {
-        self.rows[..i].iter().map(RowGeom::height).sum()
+        self.edges[i]
     }
 
     pub fn bottom(&self, i: usize) -> f64 {
-        self.top(i) + self.rows[i].height()
+        self.edges[i + 1]
     }
 
     pub fn total_height(&self) -> f64 {
-        self.rows.iter().map(RowGeom::height).sum()
+        self.edges[self.len()]
     }
 
     /// Slide rectangle as (x, y, w, h) in page coordinates.
@@ -119,14 +161,11 @@ impl DeckLayout {
         if self.rows.is_empty() {
             return None;
         }
-        let mut top = 0.0;
-        for (i, row) in self.rows.iter().enumerate() {
-            top += row.height();
-            if y < top {
-                return Some(i);
-            }
-        }
-        Some(self.rows.len() - 1)
+        Some(
+            self.edges[1..]
+                .partition_point(|&edge| edge <= y)
+                .min(self.len() - 1),
+        )
     }
 
     /// The row whose growth band contains page y, if any.
@@ -140,10 +179,41 @@ impl DeckLayout {
     pub fn grow(&mut self, i: usize) -> Shift {
         let at = self.bottom(i);
         self.rows[i].extra_height += GROWTH_STEP;
+        self.rebuild_edges(i);
         Shift {
             at,
             delta: GROWTH_STEP,
         }
+    }
+
+    /// A manual drag reserves the resulting height, even if still blank.
+    /// Keep ink belonging to the row clear of the next slide. The preview
+    /// uses the same limits as the release.
+    pub fn drag_delta(&self, i: usize, delta: f64, lowest_ink_rel: Option<f64>) -> f64 {
+        let row = &self.rows[i];
+        let room = row
+            .extra_height
+            .min(row.height() - lowest_ink_rel.map_or(0., Self::min_height))
+            .max(0.);
+        let delta = delta.max(-room);
+        if !delta.is_finite() || delta.abs() < MIN_SHIFT {
+            return 0.;
+        }
+        (delta * 1000.).ceil() / 1000.
+    }
+
+    pub fn reserve(&mut self, i: usize, extra: f64) {
+        self.rows[i].reserved = extra.clamp(0., self.rows[i].extra_height);
+    }
+
+    /// Change row `i` by `delta` (from [`Self::drag_delta`]) and reserve the
+    /// whole extra height that results, so tidy-up leaves it alone.
+    pub fn resize(&mut self, i: usize, delta: f64) -> Shift {
+        let at = self.bottom(i);
+        self.rows[i].extra_height = (self.rows[i].extra_height + delta).max(0.);
+        self.rebuild_edges(i);
+        self.reserve(i, self.rows[i].extra_height);
+        Shift { at, delta }
     }
 
     /// Row height needed so the lowest ink (relative to the row top) sits
@@ -157,12 +227,14 @@ impl DeckLayout {
     pub fn tidy(&mut self, i: usize, lowest_ink_rel: Option<f64>) -> Option<Shift> {
         let need = lowest_ink_rel.map_or(0.0, Self::min_height);
         let before_bottom = self.bottom(i);
-        let mut removed = 0.0;
-        while self.rows[i].extra_height >= GROWTH_STEP
-            && self.rows[i].height() - GROWTH_STEP >= need
-        {
-            self.rows[i].extra_height -= GROWTH_STEP;
-            removed += GROWTH_STEP;
+        let row = &self.rows[i];
+        let room = (row.height() - need)
+            .min(row.extra_height - row.reserved)
+            .max(0.);
+        let removed = (room / GROWTH_STEP).floor() * GROWTH_STEP;
+        if removed > 0. {
+            self.rows[i].extra_height -= removed;
+            self.rebuild_edges(i);
         }
         (removed > 0.0).then_some(Shift {
             at: before_bottom,
@@ -174,14 +246,7 @@ impl DeckLayout {
     /// last row. The engine holds an invisible anchor stroke at each, so its
     /// undo and redo carry the layout along with the ink.
     pub fn boundaries(&self) -> Vec<f64> {
-        let mut ys = Vec::with_capacity(self.rows.len() + 1);
-        let mut y = 0.0;
-        ys.push(y);
-        for row in &self.rows {
-            y += row.height();
-            ys.push(y);
-        }
-        ys
+        self.edges.clone()
     }
 
     /// Take row heights from the anchors' positions after an undo or redo.
@@ -206,8 +271,12 @@ impl DeckLayout {
             let extra = (extra.max(0.0) * 1000.0).round() / 1000.0;
             if (row.extra_height - extra).abs() > 1e-6 {
                 row.extra_height = extra;
+                row.reserved = row.reserved.min(extra);
                 changed = true;
             }
+        }
+        if changed {
+            self.rebuild_edges(0);
         }
         changed
     }
@@ -219,6 +288,7 @@ impl DeckLayout {
             .map(|r| RowSpec {
                 slide: r.slide,
                 extra_height: r.extra_height,
+                reserved: r.reserved,
             })
             .collect()
     }
@@ -228,6 +298,50 @@ impl DeckLayout {
 mod tests {
     use super::*;
 
+    #[test]
+    fn visible_tracks_growth_tidy_and_undo() {
+        let mut layout = DeckLayout::new(&specs(&[0.; 4]), &[2.; 4], 800.).unwrap();
+        let before = layout.boundaries();
+        assert_eq!(layout.visible(420., 840.), 0..3);
+        assert_eq!(layout.visible(2000., 2400.), 4..4);
+        assert_eq!(layout.visible(-100., -5.), 0..0);
+        layout.grow(0);
+        assert_eq!(layout.visible(500., 550.), 0..1);
+        layout.tidy(0, None);
+        assert_eq!(layout.visible(500., 550.), 1..2);
+        layout.grow(2);
+        assert!(layout.follow_boundaries(&before));
+        assert_eq!(layout.boundaries(), before);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark, run with --release --ignored --nocapture"]
+    fn benchmark_viewport() {
+        use std::hint::black_box;
+        let layout = DeckLayout::new(&specs(&[0.; 1000]), &[2.; 1000], 800.).unwrap();
+        let start = std::time::Instant::now();
+        for n in 0..100 {
+            let top = black_box(n as f64 * 4000.);
+            let bottom = top + 900.;
+            let mut y = 0.;
+            let mut expected = Vec::new();
+            for (i, row) in layout.rows.iter().enumerate() {
+                y += row.height();
+                if y >= top && y - row.height() <= bottom {
+                    expected.push(i);
+                }
+            }
+            assert_eq!(layout.visible(top, bottom).collect::<Vec<_>>(), expected);
+        }
+        eprintln!("100 linear passes + validation: {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        for n in 0..100_000 {
+            let top = black_box((n % 100) as f64 * 4000.);
+            black_box(layout.visible(top, top + 900.));
+        }
+        eprintln!("100000 indexed viewport lookups: {:?}", start.elapsed());
+    }
+
     fn specs(extra: &[f64]) -> Vec<RowSpec> {
         extra
             .iter()
@@ -235,6 +349,7 @@ mod tests {
             .map(|(i, e)| RowSpec {
                 slide: i as u32 + 1,
                 extra_height: *e,
+                reserved: 0.,
             })
             .collect()
     }

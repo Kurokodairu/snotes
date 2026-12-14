@@ -1,104 +1,99 @@
-//! PDF slides through rnote's hayro-based import. Part of the engine adapter:
-//! the only place that calls rnote's PDF code.
-
-// Not called from the canvas yet; the page session wires it in next.
-#![allow(dead_code)]
-
-use rnote_engine::document::Format;
-use rnote_engine::engine::import::PdfImportPrefs;
-use rnote_engine::strokes::BitmapImage;
+//! Same Hayro renderer as Rnote, with one parsed PDF per open deck.
+//! Feed its premultiplied pixels directly to GTK instead of encoding a PNG
+//! only to decode it again for every slide and zoom level.
+use hayro::hayro_syntax::Pdf;
+use std::sync::Arc;
 
 /// One rendered slide: RGBA with premultiplied alpha, drawn `width` x `height`
 /// document units large.
 #[derive(Debug, Clone)]
 pub struct SlideBitmap {
+    #[cfg(test)]
     pub width: f64,
+    #[cfg(test)]
     pub height: f64,
     pub pixel_width: u32,
     pub pixel_height: u32,
     pub rgba_premultiplied: Vec<u8>,
 }
 
-fn prefs(width: f64, scale: f64) -> (PdfImportPrefs, Format) {
-    let format = Format::default();
-    let prefs = PdfImportPrefs {
-        // rnote sizes pages as a percentage of the format width.
-        page_width_perc: width / format.width() * 100.0,
-        bitmap_scalefactor: scale,
-        adjust_document: false,
-        ..PdfImportPrefs::default()
-    };
-    (prefs, format)
-}
+pub struct Deck(Pdf);
 
-fn render(
-    pdf: &[u8],
-    range: std::ops::Range<usize>,
-    width: f64,
-    scale: f64,
-) -> Result<Vec<BitmapImage>, String> {
-    let (prefs, format) = prefs(width, scale);
-    BitmapImage::from_pdf_bytes(
-        pdf,
-        prefs,
-        nalgebra::vector![0.0, 0.0],
-        Some(range),
-        &format,
-        None,
-    )
-    .map_err(|e| e.to_string())
-}
-
-fn page_sizes(pdf: &[u8]) -> Result<Vec<(f64, f64)>, String> {
-    let doc = hayro::hayro_syntax::Pdf::new(std::sync::Arc::new(pdf.to_vec()))
-        .map_err(|e| format!("not a readable PDF: {e:?}"))?;
-    let sizes: Vec<(f64, f64)> = doc
-        .pages()
-        .iter()
-        .map(|page| {
-            let (w, h) = page.render_dimensions();
-            (f64::from(w), f64::from(h))
-        })
-        .collect();
-    if sizes.is_empty() {
-        return Err("no pages in this PDF".into());
+impl Deck {
+    pub fn parse(bytes: Arc<Vec<u8>>) -> Result<Self, String> {
+        let pdf = Pdf::new(bytes).map_err(|e| format!("not a readable PDF: {e:?}"))?;
+        if pdf.pages().is_empty() {
+            return Err("no pages in this PDF".into());
+        }
+        Ok(Self(pdf))
     }
-    Ok(sizes)
+
+    pub fn aspects(&self) -> Vec<f64> {
+        self.0
+            .pages()
+            .iter()
+            .map(|p| {
+                let (w, h) = p.render_dimensions();
+                f64::from(w) / f64::from(h)
+            })
+            .collect()
+    }
+
+    pub fn render(&self, index: usize, width: f64, scale: f64) -> Result<SlideBitmap, String> {
+        let page = self
+            .0
+            .pages()
+            .get(index)
+            .ok_or_else(|| format!("no page at index {index}"))?;
+        let (w, h) = page.render_dimensions();
+        let height = width * f64::from(h) / f64::from(w);
+        if ![width, height, scale]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.)
+        {
+            return Err("invalid slide dimensions".into());
+        }
+        // Limit a single retained texture to roughly 24 MiB, even for
+        // portrait decks on a high-DPI screen at maximum zoom.
+        let scale = scale
+            .min((6_000_000. / (width * height)).sqrt())
+            .min(8192. / width.max(height));
+        let pixel_width = (width * scale).ceil() as u16;
+        let pixel_height = (height * scale).ceil() as u16;
+        let zoom = (width * scale / f64::from(w)) as f32;
+        let settings = hayro::RenderSettings {
+            x_scale: zoom,
+            y_scale: zoom,
+            width: Some(pixel_width),
+            height: Some(pixel_height),
+            bg_color: hayro::vello_cpu::color::AlphaColor::WHITE,
+        };
+        let pixels = hayro::render(page, &Default::default(), &settings);
+        Ok(SlideBitmap {
+            #[cfg(test)]
+            width,
+            #[cfg(test)]
+            height,
+            pixel_width: pixel_width.into(),
+            pixel_height: pixel_height.into(),
+            rgba_premultiplied: pixels.data_as_u8_slice().to_vec(),
+        })
+    }
 }
 
-/// Aspect ratio (width / height) of every page, read from the page
-/// dimensions without rendering anything.
+#[cfg(test)]
 pub fn page_aspects(pdf: &[u8]) -> Result<Vec<f64>, String> {
-    Ok(page_sizes(pdf)?.into_iter().map(|(w, h)| w / h).collect())
+    Ok(Deck::parse(Arc::new(pdf.to_vec()))?.aspects())
 }
 
-/// Render page `index` (0-based) `width` document units wide, with `scale`
-/// pixels per unit.
+#[cfg(test)]
 pub fn render_slide(
     pdf: &[u8],
     index: usize,
     width: f64,
     scale: f64,
 ) -> Result<SlideBitmap, String> {
-    // rnote sizes every page relative to the deck's first page, so a page of a
-    // different width needs its requested width corrected to land on `width`.
-    let sizes = page_sizes(pdf)?;
-    let (first_w, _) = sizes[0];
-    let (page_w, _) = *sizes
-        .get(index)
-        .ok_or_else(|| format!("no page {index} in a deck of {}", sizes.len()))?;
-    let image = render(pdf, index..index + 1, width * first_w / page_w, scale)?
-        .into_iter()
-        .next()
-        .ok_or("page did not render")?;
-    let half = image.rectangle.cuboid.half_extents;
-    Ok(SlideBitmap {
-        width: half.x * 2.0,
-        height: half.y * 2.0,
-        pixel_width: image.image.pixel_width,
-        pixel_height: image.image.pixel_height,
-        rgba_premultiplied: image.image.data.to_vec(),
-    })
+    Deck::parse(Arc::new(pdf.to_vec()))?.render(index, width, scale)
 }
 
 /// A minimal PDF with the given page sizes (points), built for tests; page 1

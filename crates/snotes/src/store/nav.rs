@@ -9,10 +9,17 @@ use std::path::Path;
 /// Longest display name.
 pub const NAME_MAX: usize = 100;
 
+/// Size of the fixed notebook colour palette.
+pub const NOTEBOOK_COLOURS: u8 = 8;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NotebookFile {
     pub schema: u32,
     pub name: String,
+    /// Index into the notebook palette the user chose; absent means automatic.
+    /// (Since schema 2.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<u8>,
     /// Section folder ids in the user's order (advisory).
     #[serde(default)]
     pub sections: Vec<String>,
@@ -22,6 +29,9 @@ pub struct NotebookFile {
 pub struct SectionFile {
     pub schema: u32,
     pub name: String,
+    /// Optional index in the notebook palette. Missing on schema 1 and 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<u8>,
     /// Page folder ids in the user's order (advisory).
     #[serde(default)]
     pub pages: Vec<String>,
@@ -92,6 +102,7 @@ impl NotebookFile {
         Ok(Self {
             schema: SCHEMA,
             name: clean_name(name)?,
+            colour: None,
             sections: Vec::new(),
         })
     }
@@ -118,6 +129,7 @@ impl SectionFile {
         Ok(Self {
             schema: SCHEMA,
             name: clean_name(name)?,
+            colour: None,
             pages: Vec::new(),
         })
     }
@@ -183,6 +195,7 @@ mod tests {
     use std::fs;
 
     const NOTEBOOK_V1: &str = include_str!("fixtures/notebook-v1.json");
+    const NOTEBOOK_V2: &str = include_str!("fixtures/notebook-v2.json");
     const SECTION_V1: &str = include_str!("fixtures/section-v1.json");
     const LIBRARY_V1: &str = include_str!("fixtures/library-v1.json");
     const TRASH_V1: &str = include_str!("fixtures/trash-v1.json");
@@ -203,11 +216,49 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_1_notebook_migrates_to_the_current_schema_without_a_colour() {
+        let (_t, p) = file(NOTEBOOK_V1);
+        let nb = NotebookFile::load(&p).unwrap();
+        assert_eq!(nb.schema, SCHEMA);
+        assert_eq!(nb.colour, None);
+    }
+
+    #[test]
+    fn schema_2_notebook_fixture_loads_its_colour() {
+        let (_t, p) = file(NOTEBOOK_V2);
+        let nb = NotebookFile::load(&p).unwrap();
+        assert_eq!(nb.name, "FYS230");
+        assert_eq!(nb.colour, Some(3));
+        assert_eq!(nb.sections, ["lectures", "exercises"]);
+    }
+
+    #[test]
+    fn a_notebook_without_a_colour_is_saved_without_the_field() {
+        let (_t, p) = file("");
+        NotebookFile::new("X").unwrap().save(&p).unwrap();
+        assert!(!fs::read_to_string(&p).unwrap().contains("colour"));
+    }
+
+    #[test]
     fn schema_1_section_fixture_loads() {
         let (_t, p) = file(SECTION_V1);
         let s = SectionFile::load(&p).unwrap();
         assert_eq!(s.name, "Lectures");
         assert_eq!(s.pages, ["2026-10-12-phasors", "2026-10-14-waves"]);
+    }
+
+    #[test]
+    fn older_sections_keep_their_order_and_gain_automatic_colour() {
+        for version in [1, 2] {
+            let (_t, p) = file(&SECTION_V1.replacen(": 1", &format!(": {version}"), 1));
+            let mut section = SectionFile::load(&p).unwrap();
+            assert_eq!(section.schema, SCHEMA);
+            assert_eq!(section.colour, None);
+            section.colour = Some(4);
+            section.save(&p).unwrap();
+            assert_eq!(SectionFile::load(&p).unwrap(), section);
+            assert_eq!(section.pages, ["2026-10-12-phasors", "2026-10-14-waves"]);
+        }
     }
 
     #[test]

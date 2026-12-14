@@ -1,0 +1,42 @@
+# Maintainer: Jørgen
+#
+# LOCAL-CHECKOUT PKGBUILD. SnoteS is not published yet, so this builds the
+# working tree one level up ("$startdir/.."), not a downloaded tarball.
+# Run `makepkg -si` inside packaging/. Cargo fetches the rnote-engine git
+# dependency, so the first build needs network access (or a warm cargo cache).
+#
+# Once there is a tagged release: replace the local build with
+#   source=("$pkgname-$pkgver.tar.gz::<release tarball url>")
+#   sha256sums=('<sum>')
+# and change "$startdir/.." to "$srcdir/$pkgname-$pkgver".
+pkgname=snotes
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Handwriting notes with lecture PDF annotation, built on the Rnote ink engine'
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=(gtk4 libadwaita glib2 cairo pango graphene libxml2 alsa-lib sqlite curl)
+makedepends=(rust cargo clang pkgconf git)
+options=(!lto)
+
+_root="$startdir/.."
+
+build() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$_root/target"
+  cargo build --release --locked --features gui
+}
+
+package() {
+  cd "$_root"
+  install -Dm755 target/release/snotes "$pkgdir/usr/bin/snotes"
+  install -Dm644 packaging/dev.snotes.SnoteS.desktop \
+    "$pkgdir/usr/share/applications/dev.snotes.SnoteS.desktop"
+  install -Dm644 packaging/dev.snotes.SnoteS.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.snotes.SnoteS.svg"
+  install -Dm644 packaging/dev.snotes.SnoteS-symbolic.svg \
+    "$pkgdir/usr/share/icons/hicolor/symbolic/apps/dev.snotes.SnoteS-symbolic.svg"
+  install -Dm644 packaging/dev.snotes.SnoteS.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/dev.snotes.SnoteS.metainfo.xml"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

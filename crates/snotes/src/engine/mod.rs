@@ -3,15 +3,23 @@
 
 pub mod ink;
 pub mod pdf;
+pub mod pdf_text;
+mod selection;
+#[cfg(feature = "gui")]
+pub use selection::{SELECTION_FRAME_PAD, STROKE_CONTENT_MIME};
 
 use crate::snap::{SnapDetector, SnapEvent};
-use rnote_compose::builders::ShapeBuilderType;
+use crate::state::{EraserMode, InkSettings, PenPressure, SideButton};
+use rnote_compose::builders::{PenPathBuilderType, ShapeBuilderType};
 use rnote_compose::penevent::PenEvent;
 use rnote_compose::penpath::Element;
+use rnote_compose::style::PressureCurve;
 use rnote_engine::document::background::PatternStyle;
 use rnote_engine::engine::{EngineConfig, EngineConfigShared};
 use rnote_engine::engine::{EngineTask, EngineTaskReceiver};
 use rnote_engine::pens::pensconfig::brushconfig::BrushStyle;
+use rnote_engine::pens::pensconfig::eraserconfig::EraserStyle;
+use rnote_engine::pens::pensconfig::selectorconfig::SelectorStyle;
 use rnote_engine::pens::pensconfig::toolsconfig::ToolStyle;
 use rnote_engine::pens::{PenMode, PenStyle};
 use rnote_engine::{Engine, WidgetFlags};
@@ -20,6 +28,8 @@ use std::time::Instant;
 
 /// The highlighter is drawn this many times wider than the pen.
 const HIGHLIGHTER_WIDTH_FACTOR: f64 = 3.0;
+/// The highlighter's alpha, so writing shows through it.
+const HIGHLIGHTER_ALPHA: f32 = 0.35;
 
 /// rnote's brush ignores pen-down this far outside the document (`INPUT_OVERSHOOT` upstream).
 const BRUSH_INPUT_OVERSHOOT: f64 = 30.0;
@@ -42,6 +52,31 @@ pub struct PenSample {
 pub enum PenTool {
     Pen,
     Eraser,
+    /// The stylus' side button is held: the stroke selects, whatever tool the
+    /// toolbar shows.
+    Selector,
+}
+
+impl PenTool {
+    /// The tool for a stroke made with the second button held, as set in the
+    /// menu. The eraser end is not changed by the button.
+    pub fn with_side_button(self, button: SideButton) -> PenTool {
+        match (self, button) {
+            (PenTool::Pen, SideButton::Select) => PenTool::Selector,
+            (PenTool::Pen, SideButton::Erase) => PenTool::Eraser,
+            (tool, _) => tool,
+        }
+    }
+}
+
+/// rnote's pressure curve for a pressure setting.
+fn pressure_curve(pressure: PenPressure) -> PressureCurve {
+    match pressure {
+        PenPressure::Off => PressureCurve::Const,
+        PenPressure::Light => PressureCurve::Sqrt,
+        PenPressure::Normal => PressureCurve::Linear,
+        PenPressure::Firm => PressureCurve::Pow2,
+    }
 }
 
 /// The tool selected in the toolbar. The stylus eraser end overrides it while touching.
@@ -59,6 +94,11 @@ pub enum ShapeKind {
     Line,
     Rect,
     Ellipse,
+    Arrow,
+    Axes,
+    QuadrantAxes,
+    Axes3D,
+    Grid,
 }
 
 /// Colour with components in 0.0..=1.0.
@@ -108,7 +148,7 @@ impl From<WidgetFlags> for Update {
 }
 
 /// Room left of and above the page, in widget pixels, when panned to its edge.
-const VIEW_GUTTER: f64 = 24.0;
+const VIEW_GUTTER: f64 = 10.0;
 
 /// Owns the rnote engine instance behind SnoteS' own interface.
 pub struct InkEngine {
@@ -122,20 +162,37 @@ pub struct InkEngine {
     stroke_in_bounds: bool,
     /// A stroke is currently down.
     stroking: bool,
+    contact: Option<Instant>,
+    sample_times: Vec<f64>,
+    timings: slotmap::SecondaryMap<rnote_engine::store::StrokeKey, Vec<f64>>,
     /// The live stroke has been snapped to a line (the shaper tool is active).
     snapped: bool,
     /// The current stroke is ink (not an eraser stroke).
     stroke_is_ink: bool,
     /// Document position of the latest pen-down sample.
     last_down: Option<(f64, f64)>,
+    /// The current stroke began as a selection (the toolbar's lasso or the side button).
+    stroke_selecting: bool,
+    /// Whether the page holds ink, once asked (see `has_ink`).
+    has_ink_cache: std::cell::Cell<Option<bool>>,
+    /// Document position where the current stroke began.
+    stroke_start: Option<(f64, f64)>,
+    /// The tool the current stroke began with. A button released early must
+    /// not change what the rest of the stroke does.
+    stroke_tool: PenTool,
     /// Where the last finished ink stroke ended, until taken.
     stroke_end: Option<(f64, f64)>,
+    /// Curve applied to the pen's pressure as it comes in.
+    pressure_curve: PressureCurve,
 }
 
 impl InkEngine {
     pub fn new() -> Self {
         let mut inner = Engine::default();
-        let config = EngineConfigShared::from(EngineConfig::default());
+        let mut engine_config = EngineConfig::default();
+        // A real lasso, not the default rectangle, for the Lasso tool and the side button.
+        engine_config.pens_config.selector_config.style = SelectorStyle::Polygon;
+        let config = EngineConfigShared::from(engine_config);
         let _ = inner.install_config(&config, None);
         {
             // The canvas draws the page and its slides itself; the engine only
@@ -154,11 +211,44 @@ impl InkEngine {
             style: None,
             stroke_in_bounds: false,
             stroking: false,
+            contact: None,
+            sample_times: Vec::new(),
+            timings: slotmap::SecondaryMap::new(),
             snapped: false,
             stroke_is_ink: false,
             last_down: None,
+            stroke_selecting: false,
+            has_ink_cache: std::cell::Cell::new(None),
+            stroke_start: None,
+            stroke_tool: PenTool::Pen,
             stroke_end: None,
+            pressure_curve: PressureCurve::Linear,
         }
+    }
+
+    /// Pen feel from the menu: pressure curve, smoothing and eraser mode.
+    ///
+    /// The pressure curve is applied to the pen's pressure on the way in,
+    /// with rnote's curve maths, and the brushes keep their linear curve.
+    /// Pages store points and pressure only (no curve), so a stroke must look
+    /// the same when it is reloaded or exported: setting rnote's per-style
+    /// curve would only hold until the page is reopened.
+    pub fn set_ink_settings(&mut self, settings: InkSettings) -> Update {
+        self.pressure_curve = pressure_curve(settings.pressure);
+        let mut config = self.config.write();
+        let pens = &mut config.pens_config;
+        // Modeled is rnote's default; both builders make straight segments
+        // through their points, which is what pages store.
+        pens.brush_config.builder_type = if settings.smoothing {
+            PenPathBuilderType::Modeled
+        } else {
+            PenPathBuilderType::Simple
+        };
+        pens.eraser_config.style = match settings.eraser {
+            EraserMode::WholeStrokes => EraserStyle::TrashCollidingStrokes,
+            EraserMode::Partial => EraserStyle::SplitCollidingStrokes,
+        };
+        Update::default()
     }
 
     #[cfg(test)]
@@ -184,8 +274,14 @@ impl InkEngine {
                 Tool::Shaper(kind) => {
                     pens.shaper_config.builder_type = match kind {
                         ShapeKind::Line => ShapeBuilderType::Line,
-                        ShapeKind::Rect => ShapeBuilderType::Rectangle,
                         ShapeKind::Ellipse => ShapeBuilderType::Ellipse,
+                        ShapeKind::Arrow => ShapeBuilderType::Arrow,
+                        ShapeKind::Axes => ShapeBuilderType::CoordSystem2D,
+                        ShapeKind::QuadrantAxes => ShapeBuilderType::QuadrantCoordSystem2D,
+                        ShapeKind::Axes3D => ShapeBuilderType::CoordSystem3D,
+                        // A grid is dragged out as a box (the live preview is a
+                        // rectangle) and turned into lines when the stroke ends.
+                        ShapeKind::Rect | ShapeKind::Grid => ShapeBuilderType::Rectangle,
                     };
                     PenStyle::Shaper
                 }
@@ -204,10 +300,12 @@ impl InkEngine {
         {
             let mut config = self.config.write();
             let pens = &mut config.pens_config;
+            let highlight = Rgba(colour.0, colour.1, colour.2, HIGHLIGHTER_ALPHA);
             let colour = rnote_compose::Color::from(colour);
             pens.brush_config.solid_options.stroke_color = Some(colour);
             pens.brush_config.solid_options.stroke_width = width;
-            pens.brush_config.marker_options.stroke_color = Some(colour);
+            pens.brush_config.marker_options.stroke_color =
+                Some(rnote_compose::Color::from(highlight));
             pens.brush_config.marker_options.stroke_width = width * HIGHLIGHTER_WIDTH_FACTOR;
             pens.shaper_config.smooth_options.stroke_color = Some(colour);
             pens.shaper_config.smooth_options.stroke_width = width;
@@ -218,6 +316,17 @@ impl InkEngine {
     /// Move the view so the content follows a drag of (dx, dy) widget pixels.
     pub fn pan_by(&mut self, dx: f64, dy: f64) -> Update {
         let offset = Self::clamp_offset(self.inner.camera.offset() - nalgebra::vector![dx, dy]);
+        let flags = self.inner.camera_set_offset_expand(offset)
+            | self.inner.update_rendering_current_viewport();
+        flags.into()
+    }
+
+    /// Scroll so document y `y` sits a little below the top of the view,
+    /// keeping the zoom and the sideways position.
+    pub fn scroll_to_doc_y(&mut self, y: f64) -> Update {
+        let zoom = self.inner.camera.total_zoom();
+        let x = self.inner.camera.offset().x;
+        let offset = Self::clamp_offset(nalgebra::vector![x, y * zoom - 2.0 * VIEW_GUTTER]);
         let flags = self.inner.camera_set_offset_expand(offset)
             | self.inner.update_rendering_current_viewport();
         flags.into()
@@ -352,11 +461,17 @@ impl InkEngine {
     }
 
     pub fn undo(&mut self, now: Instant) -> Update {
-        self.inner.undo(now).into()
+        self.has_ink_cache.set(None);
+        let mut update: Update = self.inner.undo(now).into();
+        update.merge(self.sync_selection_mode());
+        update
     }
 
     pub fn redo(&mut self, now: Instant) -> Update {
-        self.inner.redo(now).into()
+        self.has_ink_cache.set(None);
+        let mut update: Update = self.inner.redo(now).into();
+        update.merge(self.sync_selection_mode());
+        update
     }
 
     /// Number of undo steps available. Stands in for a stroke count in tests,
@@ -421,23 +536,58 @@ impl InkEngine {
         Element::new(nalgebra::vector![doc.x.max(0.0), doc.y], sample.pressure)
     }
 
+    /// The stylus pressure after the menu's pressure curve. Only real pen
+    /// pressure goes through it: mouse and finger strokes keep their fixed
+    /// pressure, so the setting never changes their width.
+    pub fn pen_pressure(&self, raw: f64) -> f64 {
+        self.pressure_curve.apply(1.0, raw.clamp(0.0, 1.0))
+    }
+
     pub fn pen_down(&mut self, sample: PenSample, tool: PenTool, now: Instant) -> Update {
-        let snappable = tool == PenTool::Pen && matches!(self.tool, Tool::Pen | Tool::Highlighter);
+        let mut update = Update::default();
         if !self.stroking {
             self.stroking = true;
+            self.contact = Some(now);
+            self.sample_times.clear();
+            self.stroke_tool = tool;
             self.snap.reset();
             self.stroke_in_bounds = self.brush_accepts(sample);
-            self.stroke_is_ink = tool == PenTool::Pen && self.tool != Tool::Eraser;
+            if self.stroke_in_bounds && tool == PenTool::Selector && self.tool != Tool::Lasso {
+                // The engine drops the override itself when the selector lets go.
+                update.merge(
+                    self.inner
+                        .change_pen_style_override(Some(PenStyle::Selector))
+                        .into(),
+                );
+            }
+            self.stroke_selecting = self.stroke_in_bounds && self.selecting();
+            self.stroke_is_ink =
+                tool == PenTool::Pen && self.tool != Tool::Eraser && !self.selecting();
+            self.stroke_start = {
+                let p = self.to_doc(sample).pos;
+                Some((p.x, p.y))
+            };
         }
+        let tool = self.stroke_tool;
+        let snappable = tool == PenTool::Pen
+            && matches!(self.tool, Tool::Pen | Tool::Highlighter)
+            && !self.selecting();
         self.last_down = {
             let p = self.to_doc(sample).pos;
             Some((p.x, p.y))
         };
-        if !self.stroke_in_bounds {
+        if !self.stroke_in_bounds || self.selection_let_go() {
             // Started outside the page: nothing is drawn, nothing snaps.
-            return Update::default();
+            return update;
         }
-        let mut update = self.send(PenEventKind::Down, sample, tool, now);
+        if snappable {
+            let elapsed = now
+                .saturating_duration_since(self.contact.unwrap_or(now))
+                .as_millis() as f64;
+            self.sample_times
+                .push(elapsed.max(self.sample_times.last().copied().unwrap_or(0.)));
+        }
+        update.merge(self.send(PenEventKind::Down, sample, tool, now));
         if snappable && !self.snapped {
             if let SnapEvent::Snapped { start } = self.snap.push(sample, now) {
                 update.merge(self.begin_snapped_line(start, sample, tool, now));
@@ -447,7 +597,12 @@ impl InkEngine {
     }
 
     pub fn pen_up(&mut self, sample: PenSample, tool: PenTool, now: Instant) -> Update {
-        let update = if self.stroking && !self.stroke_in_bounds {
+        let tool = if self.stroking {
+            self.stroke_tool
+        } else {
+            tool
+        };
+        let update = if self.stroking && (!self.stroke_in_bounds || self.selection_let_go()) {
             Update::default()
         } else {
             self.send(PenEventKind::Up, sample, tool, now)
@@ -456,6 +611,11 @@ impl InkEngine {
     }
 
     pub fn pen_proximity(&mut self, sample: PenSample, tool: PenTool, now: Instant) -> Update {
+        let tool = if self.stroking {
+            self.stroke_tool
+        } else {
+            tool
+        };
         // The canvas reports a lifted stylus as proximity, never as pen-up, so
         // the stroke (snapped or not) has to be committed here.
         let kind = if self.stroking {
@@ -463,7 +623,7 @@ impl InkEngine {
         } else {
             PenEventKind::Proximity
         };
-        let update = if self.stroking && !self.stroke_in_bounds {
+        let update = if self.stroking && (!self.stroke_in_bounds || self.selection_let_go()) {
             Update::default()
         } else {
             self.send(kind, sample, tool, now)
@@ -482,9 +642,28 @@ impl InkEngine {
             && p.y <= doc.y + doc.height + BRUSH_INPUT_OVERSHOOT
     }
 
+    /// A selection (the toolbar's lasso, or the side button's) owns the pen:
+    /// strokes select or move the selection instead of drawing.
+    fn selecting(&self) -> bool {
+        self.inner.current_pen_style_w_override() == PenStyle::Selector
+    }
+
+    /// A touch outside the selection ended it mid-stroke; the rest of that
+    /// stroke must not turn into ink.
+    fn selection_let_go(&self) -> bool {
+        self.stroke_selecting && !self.selecting()
+    }
+
     fn end_stroke(&mut self, mut update: Update) -> Update {
+        self.has_ink_cache.set(None);
+        if self.stroking && self.tool == Tool::Shaper(ShapeKind::Grid) && update.modified {
+            if let (Some(a), Some(b)) = (self.stroke_start, self.last_down) {
+                update.merge(self.replace_rectangle_by_grid(a, b));
+            }
+        }
         if self.stroking && self.stroke_is_ink && self.stroke_in_bounds {
             self.stroke_end = self.last_down;
+            self.finish_timing();
         }
         self.stroking = false;
         self.snap.reset();
@@ -573,6 +752,7 @@ impl InkEngine {
         let mode = match tool {
             PenTool::Pen => PenMode::Pen,
             PenTool::Eraser => PenMode::Eraser,
+            PenTool::Selector => PenMode::Pen,
         };
         let (_propagation, flags) = self.inner.handle_pen_event(event, Some(mode), now);
         flags.into()
@@ -849,6 +1029,19 @@ mod tests {
     }
 
     #[test]
+    fn scroll_to_doc_y_brings_that_y_near_the_top() {
+        let mut e = InkEngine::new();
+        e.pan_by(-30.0, 0.0);
+        let (x, _, zoom) = e.view();
+        e.scroll_to_doc_y(500.0);
+        let (x2, y2, _) = e.view();
+        assert_eq!(x2, x);
+        assert!((y2 - (500.0 * zoom - 2.0 * VIEW_GUTTER)).abs() < 1e-6);
+        e.scroll_to_doc_y(0.0);
+        assert_eq!(e.view().1, -VIEW_GUTTER);
+    }
+
+    #[test]
     fn pan_by_moves_camera_offset() {
         // A viewport smaller than the document, so the offset is not clamped to zero.
         let mut e = InkEngine::new();
@@ -935,6 +1128,111 @@ mod tests {
         assert_eq!(opts.stroke_width, 2.0);
     }
 
+    /// Lasso the box from `min` to `max` with `tool` (the selector's style is a
+    /// freehand lasso, so the outline is traced), lifted as proximity.
+    fn drag_box(e: &mut InkEngine, tool: PenTool, min: (f64, f64), max: (f64, f64)) {
+        let t = Instant::now();
+        let p = |(x, y): (f64, f64)| PenSample {
+            x,
+            y,
+            pressure: 0.5,
+        };
+        let corners = [
+            min,
+            (max.0, min.1),
+            max,
+            (min.0, max.1),
+            min,
+            (min.0, min.1 + 1.0),
+        ];
+        e.pen_proximity(p(min), tool, t);
+        for pair in corners.windows(2) {
+            for i in 0..=10 {
+                let f = f64::from(i) / 10.0;
+                let at = (
+                    pair[0].0 + (pair[1].0 - pair[0].0) * f,
+                    pair[0].1 + (pair[1].1 - pair[0].1) * f,
+                );
+                e.pen_down(p(at), tool, t);
+            }
+        }
+        e.pen_proximity(p(min), tool, t);
+    }
+
+    fn ink_count(e: &InkEngine) -> usize {
+        e.export_strokes().0.len()
+    }
+
+    #[test]
+    fn selector_stroke_selects_without_drawing_then_the_pen_draws_again() {
+        let mut e = active();
+        stroke(&mut e, PenTool::Pen, (100.0, 100.0), (300.0, 200.0));
+        assert_eq!(ink_count(&e), 1);
+        drag_box(&mut e, PenTool::Selector, (90.0, 60.0), (340.0, 260.0));
+        assert_eq!(ink_count(&e), 1);
+        assert_eq!(e.inner.current_pen_style_w_override(), PenStyle::Selector);
+        e.take_stroke_end();
+        // The toolbar still shows the pen.
+        assert_eq!(e.tool(), Tool::Pen);
+        // The selection is dragged with the plain pen tip, like the lasso's.
+        let y_before = e.export_strokes().0[0].points[0][1];
+        stroke(&mut e, PenTool::Pen, (200.0, 150.0), (200.0, 300.0));
+        assert_eq!(ink_count(&e), 1);
+        let y_after = e.export_strokes().0[0].points[0][1];
+        assert!(y_after > y_before + 50.0, "{y_before} -> {y_after}");
+        // Moving a selection is not writing: no row grows.
+        assert_eq!(e.take_stroke_end(), None);
+        // A touch outside the selection lets go of it, then the pen draws.
+        stroke(&mut e, PenTool::Pen, (500.0, 400.0), (600.0, 400.0));
+        assert_eq!(ink_count(&e), 1);
+        stroke(&mut e, PenTool::Pen, (500.0, 450.0), (600.0, 450.0));
+        assert_eq!(ink_count(&e), 2);
+        assert_eq!(e.inner.current_pen_style_w_override(), PenStyle::Brush);
+    }
+
+    #[test]
+    fn a_selector_stroke_keeps_its_tool_if_the_button_lets_go_early() {
+        let mut e = active();
+        stroke(&mut e, PenTool::Pen, (100.0, 100.0), (300.0, 200.0));
+        let t = Instant::now();
+        let at = |x: f64, y: f64| PenSample {
+            x,
+            y,
+            pressure: 0.5,
+        };
+        e.pen_proximity(at(90.0, 60.0), PenTool::Selector, t);
+        e.pen_down(at(90.0, 60.0), PenTool::Selector, t);
+        // The button is released while the tip is still down.
+        for (x, y) in [(340.0, 60.0), (340.0, 260.0), (90.0, 260.0), (90.0, 61.0)] {
+            e.pen_down(at(x, y), PenTool::Pen, t);
+        }
+        e.pen_proximity(at(340.0, 260.0), PenTool::Pen, t);
+        assert_eq!(ink_count(&e), 1);
+        // It was a selection, still held by the selector.
+        assert_eq!(e.inner.current_pen_style_w_override(), PenStyle::Selector);
+        assert_eq!(e.undo_depth(), 1);
+    }
+
+    #[test]
+    fn the_lasso_tool_is_not_restarted_by_the_side_button() {
+        let mut e = active();
+        stroke(&mut e, PenTool::Pen, (100.0, 100.0), (300.0, 100.0));
+        e.set_tool(Tool::Lasso);
+        drag_box(&mut e, PenTool::Pen, (90.0, 60.0), (340.0, 140.0));
+        // Pressing the side button on an existing selection keeps it.
+        let t = Instant::now();
+        let at = PenSample {
+            x: 200.0,
+            y: 100.0,
+            pressure: 0.5,
+        };
+        e.pen_proximity(at, PenTool::Selector, t);
+        e.pen_down(at, PenTool::Selector, t);
+        e.pen_proximity(at, PenTool::Selector, t);
+        assert_eq!(e.inner.current_pen_style_w_override(), PenStyle::Selector);
+        assert_eq!(ink_count(&e), 1);
+    }
+
     /// Like `stroke`, but lifts the way the canvas does: as proximity, never pen-up.
     fn stroke_lifted_as_proximity(e: &mut InkEngine, from: (f64, f64), to: (f64, f64)) {
         let t = Instant::now();
@@ -959,5 +1257,158 @@ mod tests {
         // Two separate strokes: one undo leaves the first one intact.
         e.undo(Instant::now());
         assert_eq!(e.undo_depth(), 1);
+    }
+
+    /// One stroke at a steady `pressure`, returned as its stored pressures.
+    fn pressures_with(settings: InkSettings, pressure: f64) -> Vec<f64> {
+        let mut e = active();
+        e.set_ink_settings(settings);
+        let t = Instant::now();
+        let pressure = e.pen_pressure(pressure);
+        let at = |i: u32| PenSample {
+            x: 100.0 + 20.0 * f64::from(i),
+            y: 200.0,
+            pressure,
+        };
+        e.pen_proximity(at(0), PenTool::Pen, t);
+        for i in 0..=10 {
+            e.pen_down(
+                at(i),
+                PenTool::Pen,
+                t + Duration::from_millis(8 * u64::from(i)),
+            );
+        }
+        e.pen_proximity(at(10), PenTool::Pen, t + Duration::from_millis(90));
+        let (strokes, _) = e.export_strokes();
+        assert_eq!(strokes.len(), 1);
+        strokes[0].points.iter().map(|p| p[2]).collect()
+    }
+
+    #[test]
+    fn default_ink_settings_are_rnotes_defaults() {
+        let e = active();
+        let defaults = EngineConfig::default().pens_config;
+        let mut e2 = active();
+        e2.set_ink_settings(InkSettings::default());
+        for engine in [&e, &e2] {
+            let cfg = engine.config.read();
+            assert!(matches!(
+                (
+                    cfg.pens_config.brush_config.builder_type,
+                    defaults.brush_config.builder_type
+                ),
+                (PenPathBuilderType::Modeled, PenPathBuilderType::Modeled)
+            ));
+            assert!(matches!(
+                cfg.pens_config.eraser_config.style,
+                EraserStyle::TrashCollidingStrokes
+            ));
+        }
+        assert!(matches!(e.pressure_curve, PressureCurve::Linear));
+        assert!(matches!(e2.pressure_curve, PressureCurve::Const));
+    }
+
+    #[test]
+    fn pressure_off_stores_full_pressure_whatever_the_pen_does() {
+        let settings = InkSettings {
+            pressure: PenPressure::Off,
+            smoothing: false,
+            ..InkSettings::default()
+        };
+        for raw in [0.05, 0.4, 1.0] {
+            for p in pressures_with(settings, raw) {
+                assert!((p - 1.0).abs() < 1e-9, "{raw} -> {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn normal_pressure_is_stored_as_it_comes_in() {
+        let settings = InkSettings {
+            pressure: PenPressure::Normal,
+            smoothing: false,
+            ..InkSettings::default()
+        };
+        for p in pressures_with(settings, 0.25) {
+            assert!((p - 0.25).abs() < 1e-9, "{p}");
+        }
+    }
+
+    #[test]
+    fn light_and_firm_pressure_bend_the_curve() {
+        let with = |pressure| {
+            pressures_with(
+                InkSettings {
+                    pressure,
+                    smoothing: false,
+                    ..InkSettings::default()
+                },
+                0.25,
+            )
+        };
+        assert!(with(PenPressure::Light)
+            .iter()
+            .all(|p| (p - 0.5).abs() < 1e-9));
+        assert!(with(PenPressure::Firm)
+            .iter()
+            .all(|p| (p - 0.0625).abs() < 1e-9));
+        // Full pressure stays full either way.
+        for pressure in [PenPressure::Light, PenPressure::Firm] {
+            let full = pressures_with(
+                InkSettings {
+                    pressure,
+                    smoothing: false,
+                    ..InkSettings::default()
+                },
+                1.0,
+            );
+            assert!(full.iter().all(|p| (p - 1.0).abs() < 1e-9));
+        }
+    }
+
+    #[test]
+    fn smoothing_switches_the_path_builder_and_both_draw() {
+        let mut e = active();
+        e.set_ink_settings(InkSettings {
+            smoothing: false,
+            ..InkSettings::default()
+        });
+        assert!(matches!(
+            e.config.read().pens_config.brush_config.builder_type,
+            PenPathBuilderType::Simple
+        ));
+        stroke(&mut e, PenTool::Pen, (100.0, 100.0), (300.0, 120.0));
+        e.set_ink_settings(InkSettings::default());
+        assert!(matches!(
+            e.config.read().pens_config.brush_config.builder_type,
+            PenPathBuilderType::Modeled
+        ));
+        stroke(&mut e, PenTool::Pen, (100.0, 200.0), (300.0, 220.0));
+        assert_eq!(ink_count(&e), 2);
+    }
+
+    #[test]
+    fn the_second_button_does_what_the_menu_says() {
+        use SideButton::*;
+        assert_eq!(PenTool::Pen.with_side_button(Select), PenTool::Selector);
+        assert_eq!(PenTool::Pen.with_side_button(Erase), PenTool::Eraser);
+        assert_eq!(PenTool::Pen.with_side_button(Nothing), PenTool::Pen);
+        for button in [Select, Erase, Nothing] {
+            assert_eq!(PenTool::Eraser.with_side_button(button), PenTool::Eraser);
+        }
+    }
+
+    #[test]
+    fn a_stroke_with_the_button_set_to_erase_erases_and_keeps_the_tool() {
+        let mut e = active();
+        stroke(&mut e, PenTool::Pen, (100.0, 200.0), (300.0, 200.0));
+        e.take_stroke_end();
+        let tool = PenTool::Pen.with_side_button(SideButton::Erase);
+        stroke(&mut e, tool, (200.0, 150.0), (200.0, 250.0));
+        assert_eq!(ink_count(&e), 0);
+        assert_eq!(e.take_stroke_end(), None);
+        stroke(&mut e, PenTool::Pen, (100.0, 300.0), (300.0, 300.0));
+        assert_eq!(ink_count(&e), 1);
+        assert_eq!(e.tool(), Tool::Pen);
     }
 }

@@ -18,7 +18,18 @@ pub enum StrokeTool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextBox {
+    pub content: String,
+    pub size: f64,
+    pub wrap: Option<f64>,
+    /// Linear transform, in row order. The first point holds the origin.
+    pub transform: [f64; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stroke {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<TextBox>,
     pub tool: StrokeTool,
     /// RGBA, 0.0..=1.0.
     pub colour: [f32; 4],
@@ -39,6 +50,17 @@ impl InkFile {
     /// Nothing sits left of x = 0, and points have at least a position.
     pub fn validate(&self) -> Result<(), StoreError> {
         for (i, stroke) in self.strokes.iter().enumerate() {
+            if let Some(t) = &stroke.text {
+                if t.content.trim().is_empty()
+                    || !(1.0..=512.0).contains(&t.size)
+                    || t.wrap.is_some_and(|w| !(1.0..=100_000.0).contains(&w))
+                    || t.transform.iter().any(|x| !x.is_finite())
+                {
+                    return Err(StoreError::Invalid(format!(
+                        "invalid text box in stroke {i}"
+                    )));
+                }
+            }
             if stroke.points.is_empty() {
                 return Err(StoreError::Invalid(format!("stroke {i} has no points")));
             }

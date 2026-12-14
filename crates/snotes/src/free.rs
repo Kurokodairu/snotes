@@ -3,7 +3,8 @@
 //! runs the save plans on a worker.
 
 use crate::engine::ink::{InkStroke, InkTool, MARKER_STEP};
-use crate::layout::DEFAULT_SLIDE_W;
+use crate::engine::pdf::Deck;
+use crate::layout::{DEFAULT_SLIDE_W, ROW_PAD, SLIDE_X};
 use crate::store::{
     InkFile, Object, ObjectKind, PageBody, PageDir, PageFile, Stroke, StrokeTool, SCHEMA,
 };
@@ -20,8 +21,10 @@ pub struct FreeSession {
     /// Kept so every save writes the page's title back.
     title: Option<String>,
     objects: Vec<Object>,
+    /// Parsed once per PDF, shared by all of its movable slides.
+    pdfs: HashMap<String, Arc<Deck>>,
     saved_objects: Vec<Object>,
-    saved_ink: Option<InkFile>,
+    saved_ink: Option<Arc<InkFile>>,
     /// Asset files not on disk yet: path inside the page folder, bytes.
     pending_assets: Vec<(String, Arc<Vec<u8>>)>,
     next_id: u32,
@@ -39,6 +42,8 @@ pub struct FreeSavePlan {
     assets: Vec<(String, Arc<Vec<u8>>)>,
     page: Option<PageFile>,
     ink: Option<InkFile>,
+    previous: Option<Arc<InkFile>>,
+    previous_objects: Vec<Object>,
 }
 
 impl FreeSavePlan {
@@ -49,14 +54,26 @@ impl FreeSavePlan {
     /// Assets first, then ink, `page.json` last: a crash in between leaves a
     /// page that still opens.
     pub fn run(&self) -> Result<(), String> {
+        if !self.dir.path().join("page.json").is_file() {
+            return Err("Page was moved or deleted".into());
+        }
         for (rel, bytes) in &self.assets {
             self.dir.save_asset(rel, bytes).map_err(|e| e.to_string())?;
         }
         if let Some(ink) = &self.ink {
-            self.dir.save_free_ink(ink).map_err(|e| e.to_string())?;
+            self.dir
+                .checked_ink(None, self.previous.as_deref(), ink)
+                .map_err(|e| e.to_string())?;
         }
         if let Some(page) = &self.page {
-            self.dir.save_page(page).map_err(|e| e.to_string())?;
+            self.dir
+                .checked_page(
+                    &PageBody::Free {
+                        objects: self.previous_objects.clone(),
+                    },
+                    page,
+                )
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -85,14 +102,88 @@ impl FreeSession {
         let PageBody::Free { objects } = page.body else {
             return Err("this is not a free page".into());
         };
+        let mut pdfs = HashMap::new();
+        for object in &objects {
+            if object.kind == ObjectKind::PdfPage && !pdfs.contains_key(&object.asset) {
+                let bytes = std::fs::read(page_dir.join(&object.asset))
+                    .map_err(|e| format!("cannot read {}: {e}", object.asset))?;
+                pdfs.insert(
+                    object.asset.clone(),
+                    Arc::new(Deck::parse(Arc::new(bytes))?),
+                );
+            }
+        }
+        Ok(Self::from_objects(dir, page.title, objects, pdfs))
+    }
+
+    /// Movable PDF pages share one asset. Rendering is deferred until a slide
+    /// enters the viewport or an export reaches it.
+    pub fn import_pdf(
+        pdf_path: &Path,
+        page_dir: &Path,
+        title: Option<String>,
+    ) -> Result<Self, String> {
+        let bytes = Arc::new(std::fs::read(pdf_path).map_err(|e| format!("cannot read PDF: {e}"))?);
+        let deck = Arc::new(Deck::parse(bytes.clone())?);
+        let asset = format!("assets/{}.pdf", sha256_hex(&bytes));
+        let mut objects = Vec::new();
+        let mut y = ROW_PAD;
+        for (i, aspect) in deck.aspects().into_iter().enumerate() {
+            if !aspect.is_finite() || aspect <= 0. {
+                return Err(format!("invalid size for slide {}", i + 1));
+            }
+            let n = u32::try_from(i + 1).map_err(|_| "too many slides")?;
+            let h = DEFAULT_SLIDE_W / aspect;
+            objects.push(Object {
+                id: format!("o{n}"),
+                kind: ObjectKind::PdfPage,
+                asset: asset.clone(),
+                slide: Some(n),
+                x: SLIDE_X,
+                y,
+                w: DEFAULT_SLIDE_W,
+                h,
+            });
+            y += h + ROW_PAD;
+        }
+        let dir = PageDir::new(page_dir);
+        let page = PageFile {
+            schema: SCHEMA,
+            title,
+            body: PageBody::Free { objects },
+        };
+        page.validate().map_err(|e| e.to_string())?;
+        if page_dir.join("page.json").exists() {
+            return Err("That page already exists".into());
+        }
+        dir.save_asset(&asset, &bytes).map_err(|e| e.to_string())?;
+        dir.save_page(&page).map_err(|e| e.to_string())?;
+        let PageBody::Free { objects } = page.body else {
+            unreachable!()
+        };
+        Ok(Self::from_objects(
+            dir,
+            page.title,
+            objects,
+            HashMap::from([(asset, deck)]),
+        ))
+    }
+
+    fn from_objects(
+        dir: PageDir,
+        title: Option<String>,
+        objects: Vec<Object>,
+        pdfs: HashMap<String, Arc<Deck>>,
+    ) -> Self {
         let next_id = objects
             .iter()
             .filter_map(|o| o.id.strip_prefix('o')?.parse::<u32>().ok())
             .max()
             .map_or(1, |n| n + 1);
-        Ok(Self {
+        Self {
             dir,
-            title: page.title,
+            title,
+            pdfs,
             saved_objects: objects.clone(),
             versions: HashMap::from([(0, objects.clone())]),
             version: 0,
@@ -100,7 +191,11 @@ impl FreeSession {
             saved_ink: None,
             pending_assets: Vec::new(),
             next_id,
-        })
+        }
+    }
+
+    pub fn pdf_for(&self, object: &Object) -> Option<Arc<Deck>> {
+        self.pdfs.get(&object.asset).cloned()
     }
 
     pub fn path(&self) -> &Path {
@@ -133,7 +228,7 @@ impl FreeSession {
     pub fn load_strokes(&mut self) -> Result<Vec<InkStroke>, String> {
         let file = self.dir.load_free_ink().map_err(|e| e.to_string())?;
         let strokes = file.strokes.iter().map(from_store).collect();
-        self.saved_ink = Some(file);
+        self.saved_ink = Some(Arc::new(file));
         Ok(strokes)
     }
 
@@ -166,6 +261,7 @@ impl FreeSession {
         self.objects.push(Object {
             id: id.clone(),
             kind: ObjectKind::Image,
+            slide: None,
             asset,
             x: x.max(0.0),
             y: y.max(0.0),
@@ -234,7 +330,7 @@ impl FreeSession {
             strokes: strokes.iter().map(to_store).collect(),
         };
         let unchanged = match &self.saved_ink {
-            Some(saved) => *saved == file,
+            Some(saved) => **saved == file,
             None => file.strokes.is_empty(),
         };
         let page = (self.objects != self.saved_objects).then(|| PageFile {
@@ -248,6 +344,12 @@ impl FreeSession {
             dir: self.dir.clone(),
             assets: self.pending_assets.clone(),
             page,
+            previous: self.saved_ink.clone(),
+            previous_objects: if self.objects != self.saved_objects {
+                self.saved_objects.clone()
+            } else {
+                Vec::new()
+            },
             ink: (!unchanged).then_some(file),
         }
     }
@@ -264,7 +366,7 @@ impl FreeSession {
             self.saved_objects = objects.clone();
         }
         if let Some(ink) = &plan.ink {
-            self.saved_ink = Some(ink.clone());
+            self.saved_ink = Some(Arc::new(ink.clone()));
         }
     }
 }
@@ -275,23 +377,37 @@ fn round3(v: f64) -> f64 {
 
 fn to_store(s: &InkStroke) -> Stroke {
     Stroke {
+        text: s.text.clone(),
         tool: match s.tool {
             InkTool::Pen => StrokeTool::Pen,
             InkTool::Highlighter => StrokeTool::Highlighter,
         },
         colour: s.colour,
         width: round3(s.width),
-        // rnote's elements carry no timestamps yet, so `t` is 0 for now.
         points: s
             .points
             .iter()
-            .map(|p| [round3(p[0]), round3(p[1]), round3(p[2]), 0.0])
+            .enumerate()
+            .map(|(i, p)| {
+                [
+                    round3(p[0]),
+                    round3(p[1]),
+                    round3(p[2]),
+                    s.times.get(i).copied().unwrap_or(0.),
+                ]
+            })
             .collect(),
     }
 }
 
 fn from_store(s: &Stroke) -> InkStroke {
     InkStroke {
+        text: s.text.clone(),
+        times: if s.points.iter().any(|p| p[3] != 0.) {
+            s.points.iter().map(|p| p[3]).collect()
+        } else {
+            Vec::new()
+        },
         tool: match s.tool {
             StrokeTool::Pen => InkTool::Pen,
             StrokeTool::Highlighter => InkTool::Highlighter,
@@ -323,8 +439,19 @@ mod tests {
         plan
     }
 
+    #[test]
+    fn point_time_survives_a_free_page_save() {
+        let (_tmp, mut session) = page();
+        let mut s = stroke(4., 20.);
+        s.times = (0..s.points.len()).map(|i| i as f64 * 12.).collect();
+        save(&mut session, std::slice::from_ref(&s));
+        assert_eq!(session.load_strokes().unwrap()[0].times, s.times);
+    }
+
     fn stroke(x: f64, y: f64) -> InkStroke {
         InkStroke {
+            text: None,
+            times: Vec::new(),
             tool: InkTool::Pen,
             colour: [0.0, 0.0, 0.0, 1.0],
             width: 2.0,
@@ -355,6 +482,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("p");
         let page = PageFile::new_deck(crate::store::DeckRef {
+            mode: Default::default(),
             file: "slides.pdf".into(),
             sha256: "x".into(),
             pages: 1,

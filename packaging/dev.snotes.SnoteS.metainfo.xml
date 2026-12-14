@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.snotes.SnoteS</id>
+  <name>SnoteS</name>
+  <summary>Handwriting notes with lecture PDF annotation</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>SnoteS is a Linux handwriting notes app with OneNote-style notebooks and lecture-PDF annotation, with a writing margin beside each slide. It is built in Rust on Rnote's ink engine.</p>
+  </description>
+  <launchable type="desktop-id">dev.snotes.SnoteS.desktop</launchable>
+  <provides>
+    <binary>snotes</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.0.1" date="2026-11-11"/>
+  </releases>
+</component>
