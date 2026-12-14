@@ -346,6 +346,16 @@ mod tests {
         );
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].extra_height, 300.0);
+        assert_eq!(
+            deck.mode,
+            crate::layout::DeckMode::Right,
+            "pages from before schema 3 keep the right margin"
+        );
+        assert!(
+            rows.iter().all(|r| r.reserved == 0.0),
+            "nothing is reserved"
+        );
+        assert_eq!(page.schema, SCHEMA, "migrated on read");
     }
 
     #[test]
