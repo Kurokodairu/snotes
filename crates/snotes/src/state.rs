@@ -56,7 +56,7 @@ pub struct InkSettings {
 impl Default for InkSettings {
     fn default() -> Self {
         Self {
-            pressure: PenPressure::Normal,
+            pressure: PenPressure::Off,
             smoothing: true,
             eraser: EraserMode::WholeStrokes,
             side_button: SideButton::Select,
@@ -68,10 +68,13 @@ impl Default for InkSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PenPressure {
+    /// Pressure is ignored: every line is the chosen width. Handwriting
+    /// stays even, which is what notes need.
+    #[default]
+    Off,
     /// A light touch already gives a thick line.
     Light,
     /// Width follows pressure.
-    #[default]
     Normal,
     /// Only a firm press gives a thick line.
     Firm,
@@ -321,7 +324,7 @@ mod tests {
         )
         .unwrap();
         let ink = load(&path).ink;
-        assert_eq!(ink.pressure, PenPressure::Normal);
+        assert_eq!(ink.pressure, PenPressure::Off);
         assert!(ink.smoothing);
         assert_eq!(ink.eraser, EraserMode::WholeStrokes);
         assert_eq!(ink.side_button, SideButton::Select);

@@ -1163,6 +1163,7 @@ fn menu(
 /// Names of the pen settings in action targets, and back.
 fn pressure_name(p: PenPressure) -> &'static str {
     match p {
+        PenPressure::Off => "off",
         PenPressure::Light => "light",
         PenPressure::Normal => "normal",
         PenPressure::Firm => "firm",
@@ -1210,6 +1211,7 @@ fn ink_actions(
     };
     choice("pressure", pressure_name(initial.pressure), |ink, v| {
         ink.pressure = match v {
+            "off" => PenPressure::Off,
             "light" => PenPressure::Light,
             "firm" => PenPressure::Firm,
             _ => PenPressure::Normal,
@@ -1255,6 +1257,7 @@ fn ink_menu() -> gio::Menu {
         Some("Pen pressure"),
         &radio(
             &[
+                ("Off (even lines)", pressure_name(PenPressure::Off)),
                 ("Light touch", pressure_name(PenPressure::Light)),
                 ("Normal", pressure_name(PenPressure::Normal)),
                 ("Firm touch", pressure_name(PenPressure::Firm)),

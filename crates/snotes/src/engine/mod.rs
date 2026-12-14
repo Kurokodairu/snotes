@@ -72,6 +72,7 @@ impl PenTool {
 /// rnote's pressure curve for a pressure setting.
 fn pressure_curve(pressure: PenPressure) -> PressureCurve {
     match pressure {
+        PenPressure::Off => PressureCurve::Const,
         PenPressure::Light => PressureCurve::Sqrt,
         PenPressure::Normal => PressureCurve::Linear,
         PenPressure::Firm => PressureCurve::Pow2,
@@ -1302,13 +1303,29 @@ mod tests {
                 cfg.pens_config.eraser_config.style,
                 EraserStyle::TrashCollidingStrokes
             ));
-            assert!(matches!(engine.pressure_curve, PressureCurve::Linear));
+        }
+        assert!(matches!(e.pressure_curve, PressureCurve::Linear));
+        assert!(matches!(e2.pressure_curve, PressureCurve::Const));
+    }
+
+    #[test]
+    fn pressure_off_stores_full_pressure_whatever_the_pen_does() {
+        let settings = InkSettings {
+            pressure: PenPressure::Off,
+            smoothing: false,
+            ..InkSettings::default()
+        };
+        for raw in [0.05, 0.4, 1.0] {
+            for p in pressures_with(settings, raw) {
+                assert!((p - 1.0).abs() < 1e-9, "{raw} -> {p}");
+            }
         }
     }
 
     #[test]
     fn normal_pressure_is_stored_as_it_comes_in() {
         let settings = InkSettings {
+            pressure: PenPressure::Normal,
             smoothing: false,
             ..InkSettings::default()
         };
