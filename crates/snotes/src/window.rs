@@ -203,7 +203,7 @@ pub fn assemble(lib: Library) -> Parts {
         canvas,
         move |button| toolbar::choose_pdf(button, canvas.clone())
     ));
-    let text = gtk4::Button::with_label("T");
+    let text = gtk4::Button::from_icon_name("insert-text-symbolic");
     text.add_css_class("flat");
     text.set_tooltip_text(Some("Add or edit a text box (T)"));
     text.connect_clicked(glib::clone!(
