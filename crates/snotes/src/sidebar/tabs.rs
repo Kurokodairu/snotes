@@ -58,7 +58,9 @@ impl Sidebar {
             name.set_width_chars(3);
             let face = gtk4::Box::new(Orientation::Horizontal, 7);
             let icon = gtk4::Image::from_icon_name("text-x-generic-symbolic");
-            icon.add_css_class("page-icon");
+            // Not "page-icon": an icon identical to the sidebar row's shares
+            // one render node with it, which crashes the broadway test server.
+            icon.add_css_class("tab-icon");
             face.append(&icon);
             face.append(&name);
             let open = gtk4::Button::builder()
