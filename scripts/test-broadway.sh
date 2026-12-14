@@ -32,6 +32,7 @@ if [[ ${1:-} == all ]]; then
     run_test sidebar_operations
     run_test selection_actions_work_on_a_page
     run_test dragging_a_grip
+    run_test opening_a_deck_renders
     SNOTES_SHOT_WIDTH=620 SNOTES_SHOT_OUT=/tmp/snotes-narrow.png run_test window_screenshot
     SNOTES_SHOT_DECK=1 SNOTES_SHOT_PANEL=1 SNOTES_SHOT_OUT=/tmp/snotes-panel.png run_test window_screenshot
     unset SNOTES_SHOT_DARK

@@ -17,6 +17,7 @@ mod grip;
 #[cfg(test)]
 mod regression;
 mod selection;
+mod slides;
 mod transcription;
 
 type StatusHandler = Box<dyn Fn(&str)>;
@@ -121,8 +122,6 @@ const FIT_FREE_W: f64 = 1000.0;
 const SAVE_DELAY: Duration = Duration::from_millis(1500);
 /// Slide bitmaps are rendered at one of these pixels-per-unit scales.
 const SLIDE_SCALES: [f64; 6] = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
-/// Slides this many rows beyond the visible ones stay in memory.
-const SLIDE_KEEP_ROWS: usize = 2;
 
 glib::wrapper! {
     pub struct Canvas(ObjectSubclass<imp::Canvas>)
@@ -1179,19 +1178,7 @@ mod imp {
             snapshot.append_color(&look.paper, &rect(-ox, -oy, w + ox, page_h));
             self.draw_squares(snapshot, &look, (w, h), (ox, oy, zoom), page_h);
 
-            // Rows in view, and a margin of rows whose slides stay in memory.
-            let (top_doc, bottom_doc) = (oy / zoom, (oy + h) / zoom);
-            let visible = layout.visible(top_doc, bottom_doc);
-            let (first, last) = (visible.start, visible.end.saturating_sub(1));
-            let keep = first.saturating_sub(SLIDE_KEEP_ROWS)
-                ..(last + SLIDE_KEEP_ROWS + 1).min(layout.len());
-            let nearby = |slide: &u32| keep.clone().any(|i| layout.row(i).slide == *slide);
-            self.slides.borrow_mut().retain(|slide, _| nearby(slide));
-            self.slide_requested
-                .borrow_mut()
-                .retain(|slide, _| nearby(slide));
-
-            let scale = slide_scale(zoom * f64::from(self.obj().scale_factor()));
+            let visible = layout.visible(oy / zoom, (oy + h) / zoom);
             snapshot.save();
             snapshot.translate(&graphene::Point::new(-ox as f32, -oy as f32));
             snapshot.scale(zoom as f32, zoom as f32);
@@ -1204,7 +1191,6 @@ mod imp {
                     Some((texture, _)) => snapshot.append_texture(texture, &slide_rect),
                     None => snapshot.append_color(&look.placeholder, &slide_rect),
                 }
-                self.request_slide(slide, scale);
                 snapshot.append_border(
                     &gsk::RoundedRect::from_rect(slide_rect, 0.0),
                     &[1.0; 4],
@@ -1213,6 +1199,8 @@ mod imp {
                 snapshot.append_color(&line, &rect(0.0, layout.bottom(i) - 1.0, 4000.0, 1.0));
             }
             snapshot.restore();
+            // Visible slides first, then the rest of the deck in the background.
+            self.plan_slides();
             self.draw_grips(snapshot, &look, h);
         }
 
@@ -1264,14 +1252,14 @@ mod imp {
         }
 
         /// Render a slide in the background; the texture appears when ready.
-        fn request_slide(&self, slide: u32, scale: f64) {
+        pub(super) fn request_slide(&self, slide: u32, scale: f64) {
             {
                 let mut requested = self.slide_requested.borrow_mut();
                 if requested.get(&slide).is_some_and(|s| *s >= scale) {
                     return;
                 }
                 // No unbounded backlog while flicking through a lecture.
-                if self.renders.get() >= 2 {
+                if self.renders.get() >= slides::MAX_RENDERS {
                     return;
                 }
                 requested.insert(slide, scale);
@@ -1313,6 +1301,7 @@ mod imp {
                                 .insert(slide, (texture.upcast(), scale));
                             obj.queue_draw();
                         }
+                        imp.plan_slides();
                     }
                     Ok(Err(e)) => eprintln!("slide {slide} failed to render: {e}"),
                     Err(_) => eprintln!("slide {slide} failed to render: internal error"),
