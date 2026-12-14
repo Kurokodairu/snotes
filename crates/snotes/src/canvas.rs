@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod free;
+mod grip;
 #[cfg(test)]
 mod regression;
 mod selection;
@@ -945,6 +946,8 @@ mod imp {
         pub(super) pending_reveal: RefCell<Option<super::Reveal>>,
         /// A search hit's handwriting box, highlighted for a moment.
         pub(super) found: RefCell<Option<(f64, f64, f64, f64)>>,
+        /// A row's resize grip being dragged.
+        pub(super) row_drag: Cell<Option<super::grip::RowDrag>>,
         pub(super) selection_handler: RefCell<Option<super::selection::Handler>>,
         /// What the selection handler was last told.
         pub(super) selection_shown: Cell<Option<super::selection::Bounds>>,
@@ -1090,6 +1093,7 @@ mod imp {
             if let Err(e) = self.engine.borrow().draw(snapshot, w, h) {
                 eprintln!("snapshot failed: {e}");
             }
+            self.draw_row_drag(snapshot, w);
             if let Some((x, y, bw, bh)) = *self.found.borrow() {
                 let (ox, oy, zoom) = self.engine.borrow().view();
                 let area = graphene::Rect::new(
@@ -1209,6 +1213,7 @@ mod imp {
                 snapshot.append_color(&line, &rect(0.0, layout.bottom(i) - 1.0, 4000.0, 1.0));
             }
             snapshot.restore();
+            self.draw_grips(snapshot, &look, h);
         }
 
         /// Squared paper over the sheet, in widget pixels. `view` is the
@@ -1419,6 +1424,15 @@ mod imp {
 
             if let Some((sample, _)) = samples.last() {
                 self.last_pointer.set(Some((sample.x, sample.y)));
+            }
+            // A press on a row's grip resizes the row instead of drawing.
+            if !self.move_mode.get() {
+                if let Some((sample, _)) = samples.last() {
+                    if self.row_drag_event(was, state, sample.x, sample.y) {
+                        self.pen_state.set(state);
+                        return glib::Propagation::Stop;
+                    }
+                }
             }
             // The Image tool never draws: it moves images, or pans.
             if self.move_mode.get() {

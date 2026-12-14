@@ -42,6 +42,12 @@ to try it on a copy of your notes).
     move it with the Image tool, Delete removes it, Undo brings back each step.
 17. Export PDF for both kinds and open the files.
 18. Close and reopen: ink, row heights and images are as left.
+18a. Row grip (the small bar at the right end of each row's line): drag it
+    down with the pen, then with the mouse. A blue line follows; on release
+    the rows below move once. Drag it up past your ink: it stops above the
+    ink. Undo puts the row back in one step. Write in the next row: the
+    dragged-open space stays. Check the grip doesn't catch strokes you meant
+    to write near the right edge, and whether it's easy to hit with the pen.
 
 ## Look and layout (new UI)
 

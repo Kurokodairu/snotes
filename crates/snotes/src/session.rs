@@ -174,6 +174,17 @@ impl Session {
             }
     }
 
+    /// Rows can be resized by hand (not in Annotate, where rows never grow).
+    pub fn rows_resizable(&self) -> bool {
+        self.deck.mode != DeckMode::Annotate
+    }
+
+    /// Page x of the resize grip on each row's bottom edge: the right end of
+    /// the writing area, away from where the pen usually writes.
+    pub fn grip_x(&self) -> f64 {
+        self.fit_width() - 3.0 * SLIDE_X
+    }
+
     pub fn path(&self) -> &Path {
         self.dir.path()
     }
@@ -300,6 +311,33 @@ impl Session {
             shifts.push(shift);
         }
         (shifts, self.layout.owner_row(y_now))
+    }
+
+    /// The row's bottom edge was dragged by `delta` (page units). Returns the
+    /// shift for the engine, or `None` if nothing changes. Rows never get
+    /// smaller than their ink plus one band; Annotate rows keep their size.
+    pub fn resize_row(
+        &mut self,
+        i: usize,
+        delta: f64,
+        strokes: impl FnOnce() -> Vec<InkStroke>,
+    ) -> Option<Shift> {
+        if self.deck.mode == DeckMode::Annotate || i >= self.layout.len() {
+            return None;
+        }
+        let ink = strokes();
+        let lowest = lowest_ink_in_row(&self.layout, i, &ink);
+        let delta = self.layout.drag_delta(i, delta, lowest);
+        if delta == 0.0 {
+            return None;
+        }
+        let bottom = self.layout.bottom(i);
+        let mut shift = self.layout.resize(i, delta);
+        if delta > 0.0 {
+            // As with growth: ink that hangs below the edge stays with its slide.
+            shift.at = lowest_reach_above(&ink, bottom).min(bottom + MAX_STAY_REACH);
+        }
+        Some(shift)
     }
 
     /// Page y of every row boundary, for the engine's anchors.
@@ -478,6 +516,48 @@ mod tests {
         session.layout.grow(1);
         save(&mut session, &[]);
         assert_eq!(title(&dir).as_deref(), Some("Fasorer"));
+    }
+
+    #[test]
+    fn a_dragged_row_keeps_its_height_and_shrinks_only_to_its_ink() {
+        let (tmp, mut session) = imported(2);
+        let bottom = session.layout.bottom(0);
+
+        let shift = session.resize_row(0, 200.0, Vec::new).unwrap();
+        assert_eq!((shift.at, shift.delta), (bottom, 200.0));
+        assert_eq!(session.layout.bottom(0), bottom + 200.0);
+        assert_eq!(session.layout.row(0).reserved, 200.0);
+
+        // Writing in the next row does not tidy the reserved space away.
+        let below = session.layout.top(1) + 10.0;
+        let (shifts, _) = session.on_stroke_end(below, Some(0), Vec::new);
+        assert!(shifts.is_empty(), "{shifts:?}");
+
+        // Ink near the old bottom stops a shrink above it.
+        let ink = vec![stroke_at(400.0, bottom + 20.0)];
+        let shift = session.resize_row(0, -1000.0, || ink.clone()).unwrap();
+        assert!(shift.delta < 0.0);
+        let lowest = lowest_ink_in_row(&session.layout, 0, &ink).unwrap();
+        assert!(session.layout.row(0).height() >= lowest + crate::layout::BAND_H);
+        assert_eq!(
+            session.layout.row(0).reserved,
+            session.layout.row(0).extra_height
+        );
+
+        // Too small a drag does nothing.
+        assert!(session.resize_row(0, 3.0, Vec::new).is_none());
+
+        save(&mut session, &ink);
+        let reopened = Session::open(&tmp.path().join("page")).unwrap();
+        assert_eq!(reopened.layout, session.layout);
+    }
+
+    #[test]
+    fn annotate_rows_are_not_resized() {
+        let (_tmp, mut session) = imported(2);
+        session.deck.mode = DeckMode::Annotate;
+        assert!(session.resize_row(0, 200.0, Vec::new).is_none());
+        assert_eq!(session.layout.row(0).extra_height, 0.0);
     }
 
     #[test]

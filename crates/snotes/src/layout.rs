@@ -206,6 +206,16 @@ impl DeckLayout {
         self.rows[i].reserved = extra.clamp(0., self.rows[i].extra_height);
     }
 
+    /// Change row `i` by `delta` (from [`Self::drag_delta`]) and reserve the
+    /// whole extra height that results, so tidy-up leaves it alone.
+    pub fn resize(&mut self, i: usize, delta: f64) -> Shift {
+        let at = self.bottom(i);
+        self.rows[i].extra_height = (self.rows[i].extra_height + delta).max(0.);
+        self.rebuild_edges(i);
+        self.reserve(i, self.rows[i].extra_height);
+        Shift { at, delta }
+    }
+
     /// Row height needed so the lowest ink (relative to the row top) sits
     /// above the growth band.
     fn min_height(lowest_ink_rel: f64) -> f64 {
