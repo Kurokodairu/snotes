@@ -337,28 +337,31 @@ impl InkEngine {
         nalgebra::vector![offset.x.max(-VIEW_GUTTER), offset.y.max(-VIEW_GUTTER)]
     }
 
-    /// Show the page's top-left corner at zoom 1.
+    /// Changing just the camera zoom leaves old-scale jobs marked busy.
+    /// Use the engine's zoom commit to invalidate and reschedule visible ink.
+    fn commit_zoom(&mut self, zoom: f64) -> WidgetFlags {
+        self.inner.handle_engine_task(EngineTask::Zoom(zoom)).0
+    }
+
     pub fn reset_view(&mut self) -> Update {
-        let mut flags = self.inner.camera.zoom_to(1.0);
-        flags |= self
+        self.fit_width(1., 1.)
+    }
+
+    pub fn fit_width(&mut self, content_w: f64, viewport_w: f64) -> Update {
+        let zoom = Self::fit_zoom(content_w, viewport_w);
+        let mut flags = self
             .inner
             .camera_set_offset_expand(nalgebra::vector![-VIEW_GUTTER, -VIEW_GUTTER]);
-        flags |= self.inner.update_rendering_current_viewport();
+        flags |= self.commit_zoom(zoom);
         flags.into()
     }
 
-    /// Zoom so that `content_w` document units span `viewport_w` widget pixels,
-    /// page edge at the left. The camera clamps absurd zooms.
-    pub fn fit_width(&mut self, content_w: f64, viewport_w: f64) -> Update {
-        // Widget pixels per unit at zoom 1 (it includes the display scale).
-        let mut flags = self.inner.camera.zoom_to(1.0);
-        let per_unit = self.inner.camera.total_zoom();
-        flags |= self.inner.camera.zoom_to(viewport_w / content_w / per_unit);
-        flags |= self
-            .inner
-            .camera_set_offset_expand(nalgebra::vector![-VIEW_GUTTER, -VIEW_GUTTER]);
-        flags |= self.inner.update_rendering_current_viewport();
-        flags.into()
+    fn fit_zoom(content_w: f64, viewport_w: f64) -> f64 {
+        if viewport_w > 1. {
+            viewport_w / content_w
+        } else {
+            1.
+        }
     }
 
     /// Zoom by `factor` about the widget point (cx, cy), which stays fixed.
@@ -366,7 +369,9 @@ impl InkEngine {
         let camera = &self.inner.camera;
         let focus = nalgebra::vector![cx, cy];
         let doc_point = (camera.offset() + focus) / camera.total_zoom();
-        let mut flags = self.inner.camera.zoom_to(camera.zoom() * factor);
+        // Reuse the current textures during a pinch. Rnote sends a Zoom
+        // task at rest, when it can regenerate them once at the final scale.
+        let mut flags = self.inner.zoom_w_timeout(camera.total_zoom() * factor);
         let zoom = self.inner.camera.total_zoom();
         flags |= self
             .inner
@@ -507,7 +512,35 @@ impl InkEngine {
     /// Handle a background task. Returns the redraw request and whether the
     /// task loop should stop.
     pub fn handle_task(&mut self, task: EngineTask) -> (Update, bool) {
-        let (flags, quit) = self.inner.handle_engine_task(task);
+        use rnote_engine::camera::Camera;
+        use rnote_engine::strokes::content::GeneratedContentImages;
+        let moved = match &task {
+            // A delayed pinch commit must not override a newer fit or page.
+            EngineTask::Zoom(zoom) => {
+                let target = zoom.clamp(Camera::ZOOM_MIN, Camera::ZOOM_MAX);
+                if (target - self.inner.camera.total_zoom()).abs() > 1e-8 {
+                    return (Update::default(), false);
+                }
+                false
+            }
+            EngineTask::UpdateStrokeWithImages {
+                images: GeneratedContentImages::Partial { viewport, .. },
+                ..
+            } => {
+                let now = self.inner.camera.viewport();
+                viewport.mins.x > now.mins.x
+                    || viewport.mins.y > now.mins.y
+                    || viewport.maxs.x < now.maxs.x
+                    || viewport.maxs.y < now.maxs.y
+            }
+            _ => false,
+        };
+        let (mut flags, quit) = self.inner.handle_engine_task(task);
+        // A pan while this stroke was busy skipped its new viewport. Now
+        // that its partial texture is installed the store can request the rest.
+        if moved {
+            flags |= self.inner.update_content_rendering_current_viewport();
+        }
         (flags.into(), quit)
     }
 
@@ -520,6 +553,9 @@ impl InkEngine {
     }
 
     pub fn set_scale_factor(&mut self, scale_factor: f64) -> Update {
+        if self.inner.camera.scale_factor() == scale_factor {
+            return Update::default();
+        }
         self.inner.set_scale_factor(scale_factor).into()
     }
 
@@ -1071,12 +1107,12 @@ mod tests {
         let mut e = active();
         e.zoom_by(100.0, 400.0, 300.0);
         assert_eq!(
-            e.inner.camera.zoom(),
+            e.inner.camera.total_zoom(),
             rnote_engine::camera::Camera::ZOOM_MAX
         );
         e.zoom_by(1e-6, 400.0, 300.0);
         assert_eq!(
-            e.inner.camera.zoom(),
+            e.inner.camera.total_zoom(),
             rnote_engine::camera::Camera::ZOOM_MIN
         );
     }

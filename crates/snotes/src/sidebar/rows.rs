@@ -295,7 +295,6 @@ impl Sidebar {
                     RowKind::Page(page.path.clone()),
                 );
             }
-            push(self.new_page_row(&nb, sec), RowKind::Other);
         }
         let new_section = quiet_button("list-add-symbolic", "New section");
         let (this, path) = (self.clone(), nb.path.clone());
@@ -326,6 +325,7 @@ impl Sidebar {
     }
 
     fn section_row(&self, nb: &Notebook, sec: &Section, closed: bool) -> gtk4::ListBoxRow {
+        // A compact group header: chevron, colour dot, name, page count.
         let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let arrow = gtk4::Image::from_icon_name(if closed {
             "pan-end-symbolic"
@@ -333,16 +333,20 @@ impl Sidebar {
             "pan-down-symbolic"
         });
         arrow.add_css_class("dim-label");
+        arrow.add_css_class("section-arrow");
         content.append(&arrow);
         content.append(&dot(Some(sec.colour)));
         let name = label(&warned(&sec.name, sec.damaged));
         name.set_hexpand(true);
         name.add_css_class("section-name");
+        name.add_css_class("caption-heading");
         content.append(&name);
-        if closed && !sec.pages.is_empty() {
+        if !sec.pages.is_empty() {
             let count = label(&sec.pages.len().to_string());
             count.add_css_class("dim-label");
             count.add_css_class("caption");
+            count.add_css_class("numeric");
+            count.add_css_class("row-count");
             content.append(&count);
         }
 
@@ -379,6 +383,26 @@ impl Sidebar {
         let delete: Action = Rc::new(move || this.delete(&path));
         let row = gtk4::ListBoxRow::new();
         row.add_css_class("section-row");
+        let add = self.new_page_button(nb, sec);
+        content.append(&add);
+        // "+" (or Insert) on a focused header opens the same menu.
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let plain =
+                !mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
+            if plain
+                && matches!(
+                    key,
+                    gdk::Key::plus | gdk::Key::KP_Add | gdk::Key::Insert | gdk::Key::KP_Insert
+                )
+            {
+                add.popup();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        row.add_controller(keys);
         content.append(&self.row_menu(
             &row,
             vec![
@@ -402,31 +426,48 @@ impl Sidebar {
         page: &PageEntry,
         place: Option<&str>,
     ) -> gtk4::ListBoxRow {
-        let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        // One line: kind icon, title, short date on the right. Search hits
+        // add a second line with where the page lives.
+        let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let icon = gtk4::Image::from_icon_name(if page.kind == PageKind::Deck {
             "x-office-presentation-symbolic"
         } else {
             "text-x-generic-symbolic"
         });
         icon.add_css_class("page-icon");
+        icon.set_valign(gtk4::Align::Center);
         content.append(&icon);
-        let text = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+        let text = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         text.set_hexpand(true);
         text.set_valign(gtk4::Align::Center);
-        text.append(&label(&warned(&page.title, page.damaged)));
-        let date = page.date.as_deref().map(|d| short_date(d, this_year()));
-        let unreadable = (page.kind == PageKind::Unknown).then(|| "Unreadable".to_string());
-        let small: Vec<String> = [place.map(str::to_string), date, unreadable]
-            .into_iter()
-            .flatten()
-            .collect();
-        if !small.is_empty() {
-            let small = label(&small.join(" · "));
-            small.add_css_class("dim-label");
-            small.add_css_class("caption");
-            text.append(&small);
+        let title = label(&warned(&page.title, page.damaged));
+        title.add_css_class("page-title");
+        text.append(&title);
+        if let Some(place) = place {
+            let place = label(place);
+            place.add_css_class("dim-label");
+            place.add_css_class("caption");
+            text.append(&place);
         }
         content.append(&text);
+        let meta = if page.kind == PageKind::Unknown {
+            let unreadable = label("Unreadable");
+            unreadable.add_css_class("warning");
+            Some(unreadable)
+        } else {
+            page.date.as_deref().map(|d| {
+                let date = label(&short_date(d, this_year()));
+                date.add_css_class("dim-label");
+                date
+            })
+        };
+        if let Some(meta) = meta {
+            meta.add_css_class("caption");
+            meta.add_css_class("numeric");
+            meta.add_css_class("row-meta");
+            meta.set_valign(gtk4::Align::Center);
+            content.append(&meta);
+        }
 
         let (this, entry) = (self.clone(), page.clone());
         let rename: Action = Rc::new(move || {
@@ -467,6 +508,7 @@ impl Sidebar {
 
         let row = gtk4::ListBoxRow::new();
         row.add_css_class("page-row");
+        row.set_tooltip_text(Some(&page.title));
         content.append(&self.row_menu(
             &row,
             vec![
@@ -482,12 +524,19 @@ impl Sidebar {
         row
     }
 
-    /// "+ New page" under a section's pages.
-    fn new_page_row(&self, nb: &Notebook, sec: &Section) -> gtk4::ListBoxRow {
+    /// The "+" on a section header: a menu to import a PDF or start a blank
+    /// exercise page in that section. Always shown (pens cannot hover), and
+    /// at least as large as the ⋯ button so it stays easy to hit.
+    fn new_page_button(&self, nb: &Notebook, sec: &Section) -> gtk4::MenuButton {
         let button = gtk4::MenuButton::new();
-        button.set_child(Some(&quiet_content("list-add-symbolic", "New page")));
+        button.set_icon_name("list-add-symbolic");
         button.add_css_class("flat");
-        button.add_css_class("quiet");
+        button.add_css_class("section-add");
+        button.set_valign(gtk4::Align::Center);
+        button.set_size_request(32, 32);
+        let tip = format!("New page in {}", sec.name);
+        button.set_tooltip_text(Some(&tip));
+        button.update_property(&[gtk4::accessible::Property::Label(&tip)]);
         let items = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         let popover = gtk4::Popover::new();
         popover.add_css_class("menu");
@@ -513,7 +562,7 @@ impl Sidebar {
             this.remember(&n, Some(&s));
             this.inner.canvas.new_exercise_page();
         });
-        plain_row(&button, "new-page-row")
+        button
     }
 
     // ---- menus ----------------------------------------------------------------
@@ -562,6 +611,19 @@ impl Sidebar {
             }
         });
         row.add_controller(hold);
+        // The context-menu key and Shift+F10 open it from the keyboard.
+        let keys = gtk4::EventControllerKey::new();
+        let menu = button.clone();
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let shift_f10 = key == gdk::Key::F10 && mods.contains(gdk::ModifierType::SHIFT_MASK);
+            if key == gdk::Key::Menu || shift_f10 {
+                menu.popup();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        row.add_controller(keys);
         button
     }
 

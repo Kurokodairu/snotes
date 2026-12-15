@@ -24,9 +24,7 @@ impl Canvas {
         let imp = self.imp();
         let update = {
             let mut engine = imp.engine.borrow_mut();
-            let mut update = engine.import_strokes(&strokes, &[0.0]);
-            update.merge(self.fit_update(&mut engine, super::FIT_FREE_W));
-            update
+            engine.import_fitted(&strokes, &[0.0], super::FIT_FREE_W, f64::from(self.width()))
         };
         imp.slides.borrow_mut().clear();
         imp.slide_requested.borrow_mut().clear();
@@ -262,7 +260,7 @@ impl imp::Canvas {
             snapshot.save();
             snapshot.translate(&graphene::Point::new(
                 (-ox + 40.0) as f32,
-                (-oy + 40.0) as f32,
+                (-oy + 100.0) as f32,
             ));
             snapshot.append_layout(&hint, &look.hint);
             snapshot.restore();

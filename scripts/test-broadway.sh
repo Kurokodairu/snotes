@@ -28,10 +28,12 @@ export SNOTES_SHOT_OUT="${SNOTES_SHOT_OUT:-/tmp/snotes-dark.png}" SNOTES_SHOT_DA
 run_test window_screenshot
 if [[ ${1:-} == all ]]; then
     run_test navigation_and_write_races
+    run_test delayed_ink_render_after_fit_and_pan
     run_test search_finds_handwriting
     run_test sidebar_operations
     run_test selection_actions_work_on_a_page
     run_test dragging_a_grip
+    run_test pen_width_choices_keep_saved_pens
     run_test opening_a_deck_renders
     SNOTES_SHOT_WIDTH=620 SNOTES_SHOT_OUT=/tmp/snotes-narrow.png run_test window_screenshot
     SNOTES_SHOT_DECK=1 SNOTES_SHOT_PANEL=1 SNOTES_SHOT_OUT=/tmp/snotes-panel.png run_test window_screenshot

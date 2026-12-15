@@ -12,13 +12,17 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// Below this window width the pen presets and colour dots fold into one
-/// button. The unfolded centre of the header is about 770 px wide and has to
-/// fit beside the 250 to 300 px navigator and the undo, redo and menu buttons.
-const COMPACT_BELOW: f64 = 1280.0;
 /// Below this window width the navigator slides over the page instead of
 /// sitting beside it.
 const OVERLAY_BELOW: f64 = 860.0;
+/// Sidebar width when the user never dragged it, and the range a drag
+/// may set (logical pixels).
+const SIDEBAR_WIDTH: u32 = 300;
+const SIDEBAR_MIN: u32 = 220;
+const SIDEBAR_MAX: u32 = 520;
+/// The sidebar never takes more than this share of the window, so a narrow
+/// window keeps most of its width for the page whatever width was saved.
+const SIDEBAR_SHARE: f64 = 0.4;
 /// The narrowest and lowest the window can be made.
 pub const MIN_SIZE: (i32, i32) = (620, 400);
 
@@ -194,7 +198,12 @@ pub fn assemble(lib: Library) -> Parts {
     let content = adw::ToolbarView::new();
     let strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
     strip.add_css_class("tab-strip");
-    strip.append(&sidebar.tabs());
+    let tabs = sidebar.tabs();
+    tabs.add_css_class("tab-strip");
+    header.bar.pack_start(&tabs);
+    header
+        .bar
+        .set_title_widget(Some(&gtk4::Box::new(gtk4::Orientation::Horizontal, 0)));
     let import = gtk4::Button::from_icon_name("document-open-symbolic");
     import.add_css_class("flat");
     import.set_tooltip_text(Some("Import a lecture PDF (Ctrl+O)"));
@@ -211,18 +220,29 @@ pub fn assemble(lib: Library) -> Parts {
         canvas,
         move |_| canvas.text_box()
     ));
-    strip.append(&text);
+    header.palette.append(&text);
     strip.append(&import);
     content.add_top_bar(&header.bar);
-    content.add_top_bar(&strip);
+    header.bar.pack_end(&strip);
     let notes = crate::panel::build(&canvas, root, &strip, &over);
+    floating_palette(&over, &canvas, &header, &sidebar);
     content.set_content(Some(&notes));
 
     let split = adw::OverlaySplitView::new();
-    split.set_sidebar(Some(sidebar.widget()));
+    // The sidebar with a resize handle on its right edge.
+    let side = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    side.append(sidebar.widget());
+    sidebar.widget().set_hexpand(true);
+    let handle = sidebar_handle(&split, &sidebar);
+    side.append(&handle);
+    split.set_sidebar(Some(&side));
     split.set_content(Some(&content));
-    split.set_min_sidebar_width(250.0);
-    split.set_max_sidebar_width(300.0);
+    // Width is min(saved width, share of the window), but not below the
+    // minimum; the split view computes it, so window resizes need no code.
+    split.set_sidebar_width_unit(adw::LengthUnit::Px);
+    split.set_sidebar_width_fraction(SIDEBAR_SHARE);
+    split.set_min_sidebar_width(SIDEBAR_MIN as f64);
+    set_sidebar_width(&split, sidebar.width().unwrap_or(SIDEBAR_WIDTH));
     split.set_show_sidebar(!sidebar.hidden());
     split
         .bind_property("show-sidebar", &header.sidebar_toggle, "active")
@@ -250,6 +270,270 @@ pub fn assemble(lib: Library) -> Parts {
     }
 }
 
+fn set_sidebar_width(split: &adw::OverlaySplitView, width: u32) {
+    split.set_max_sidebar_width(width.clamp(SIDEBAR_MIN, SIDEBAR_MAX) as f64);
+}
+
+/// The sidebar's right edge: drag it with mouse, finger or pen to resize,
+/// double-click or double-tap to go back to the default width, or focus it
+/// and use the arrow keys (Home resets). The chosen width is saved.
+fn sidebar_handle(split: &adw::OverlaySplitView, sidebar: &Sidebar) -> gtk4::Widget {
+    let handle = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .width_request(16)
+        .vexpand(true)
+        .focusable(true)
+        .can_focus(true)
+        .accessible_role(gtk4::AccessibleRole::Separator)
+        .tooltip_text("Drag to resize the sidebar")
+        .build();
+    handle.add_css_class("sidebar-handle");
+    let thumb = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    thumb.set_halign(gtk4::Align::Center);
+    thumb.set_valign(gtk4::Align::Center);
+    thumb.set_vexpand(true);
+    thumb.set_can_target(false);
+    thumb.add_css_class("sidebar-thumb");
+    handle.append(&thumb);
+    handle.set_cursor_from_name(Some("col-resize"));
+    handle.update_property(&[gtk4::accessible::Property::Label("Resize sidebar")]);
+
+    // The width the split view actually shows: the saved width may be more
+    // than a narrow window allows.
+    let shown = {
+        let split = split.downgrade();
+        move || {
+            split.upgrade().map_or(SIDEBAR_WIDTH, |split| {
+                let room = (split.width() as f64 * SIDEBAR_SHARE) as u32;
+                let max = split.max_sidebar_width() as u32;
+                max.min(room.max(SIDEBAR_MIN))
+            })
+        }
+    };
+    // Largest width a drag may reach in this window.
+    let limit = {
+        let split = split.downgrade();
+        move || {
+            split.upgrade().map_or(SIDEBAR_MAX, |split| {
+                let room = (split.width() as f64 * SIDEBAR_SHARE) as u32;
+                room.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+            })
+        }
+    };
+    let apply = {
+        let (split, sidebar) = (split.downgrade(), sidebar.clone());
+        move |width: Option<u32>, save: bool| {
+            let Some(split) = split.upgrade() else { return };
+            set_sidebar_width(&split, width.unwrap_or(SIDEBAR_WIDTH));
+            if save {
+                sidebar.set_width(width.map(|w| w.clamp(SIDEBAR_MIN, SIDEBAR_MAX)));
+            }
+        }
+    };
+
+    let drag = gtk4::GestureDrag::new();
+    drag.set_touch_only(false);
+    drag.set_button(0);
+    // The handle moves with the pointer, so track surface positions rather
+    // than the gesture's widget-relative offset.
+    let start = Rc::new(std::cell::Cell::new(None::<(f64, u32)>));
+    let moved = Rc::new(std::cell::Cell::new(false));
+    drag.connect_drag_begin({
+        let (start, shown) = (start.clone(), shown.clone());
+        move |gesture, _, _| {
+            // Keep the split view's swipe gestures out of it.
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            let x = gesture.current_event().and_then(|e| e.position());
+            start.set(x.map(|(x, _)| (x, shown())));
+        }
+    });
+    drag.connect_drag_update({
+        let (start, apply, limit) = (start.clone(), apply.clone(), limit.clone());
+        let moved = moved.clone();
+        move |gesture, _, _| {
+            let (Some((x0, w0)), Some((x, _))) = (
+                start.get(),
+                gesture.current_event().and_then(|e| e.position()),
+            ) else {
+                return;
+            };
+            // A tap or the first pixels of a double-tap are not a resize.
+            if !moved.get() && (x - x0).abs() < 3.0 {
+                return;
+            }
+            moved.set(true);
+            let width = (w0 as f64 + x - x0).round().max(0.0) as u32;
+            apply(Some(width.clamp(SIDEBAR_MIN, limit())), false);
+        }
+    });
+    drag.connect_drag_end({
+        let (start, apply, split) = (start.clone(), apply.clone(), split.downgrade());
+        move |_, _, _| {
+            if start.take().is_some() && moved.replace(false) {
+                if let Some(split) = split.upgrade() {
+                    apply(Some(split.max_sidebar_width() as u32), true);
+                }
+            }
+        }
+    });
+    handle.add_controller(drag.clone());
+
+    let reset = gtk4::GestureClick::new();
+    reset.set_touch_only(false);
+    reset.set_button(0);
+    reset.connect_pressed({
+        let apply = apply.clone();
+        move |_, count, _, _| {
+            if count == 2 {
+                apply(None, true);
+            }
+        }
+    });
+    handle.add_controller(reset.clone());
+    reset.group_with(&drag);
+
+    let keys = gtk4::EventControllerKey::new();
+    keys.connect_key_pressed(move |_, key, _, mods| {
+        let step = if mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK) {
+            64
+        } else {
+            16
+        };
+        let now = shown();
+        let width = match key {
+            gtk4::gdk::Key::Left | gtk4::gdk::Key::KP_Left => now.saturating_sub(step),
+            gtk4::gdk::Key::Right | gtk4::gdk::Key::KP_Right => now + step,
+            gtk4::gdk::Key::Home => {
+                apply(None, true);
+                return glib::Propagation::Stop;
+            }
+            _ => return glib::Propagation::Proceed,
+        };
+        apply(Some(width.clamp(SIDEBAR_MIN, limit())), true);
+        glib::Propagation::Stop
+    });
+    handle.add_controller(keys);
+    handle.upcast()
+}
+
+/// Keep the first slide clear. Wide layouts have room above the notes
+/// column. On smaller canvases leave space below the tools for zoom.
+fn palette_origin(spare_x: i32, spare_y: i32, saved: Option<(i32, i32)>) -> (i32, i32) {
+    let (x, y) = saved.unwrap_or_else(|| {
+        if spare_x >= 620 {
+            (spare_x - 18, 16)
+        } else {
+            (spare_x / 2, spare_y - 68)
+        }
+    });
+    (
+        x.clamp(4, (spare_x - 4).max(4)),
+        y.clamp(4, (spare_y - 4).max(4)),
+    )
+}
+
+#[test]
+fn palette_avoids_the_slide_and_keeps_the_handle_reachable() {
+    assert_eq!(palette_origin(740, 900, None), (722, 16));
+    assert_eq!(palette_origin(120, 360, None), (60, 292));
+    assert_eq!(palette_origin(120, 360, Some((722, 16))), (116, 16));
+    assert_eq!(palette_origin(-5, 0, Some((1, 800))), (4, 4));
+}
+
+/// Use surface coordinates because the handle itself moves during a drag.
+fn floating_palette(over: &gtk4::Overlay, canvas: &Canvas, header: &Rc<Header>, sidebar: &Sidebar) {
+    use std::cell::Cell;
+    let bar = &header.palette;
+    bar.set_halign(gtk4::Align::Start);
+    bar.set_valign(gtk4::Align::Start);
+    let handle = gtk4::Label::new(Some("⠿"));
+    handle.set_can_target(true);
+    handle.set_width_request(30);
+    handle.set_cursor_from_name(Some("grab"));
+    handle.set_tooltip_text(Some("Drag to move tools · Double-click to reset"));
+    handle.add_css_class("drag-handle");
+    bar.prepend(&handle);
+    over.add_overlay(bar);
+
+    let target = Rc::new(Cell::new(sidebar.palette_position()));
+    let place = glib::clone!(
+        #[weak]
+        canvas,
+        #[weak]
+        header,
+        #[strong]
+        target,
+        move || {
+            let bar = &header.palette;
+            let w = canvas.width();
+            header.set_compact(w < 910);
+            let width = bar.measure(gtk4::Orientation::Horizontal, -1).1 - bar.margin_start();
+            let height = bar.measure(gtk4::Orientation::Vertical, -1).1 - bar.margin_top();
+            let (x, y) = palette_origin(w - width, canvas.height() - height, target.get());
+            bar.set_margin_start(x);
+            bar.set_margin_top(y);
+        }
+    );
+    canvas.set_resize_handler(place.clone());
+    let reset = gtk4::GestureClick::new();
+    let save = sidebar.save_palette_position();
+    reset.connect_pressed({
+        let target = target.clone();
+        let place = place.clone();
+        move |_, count, _, _| {
+            if count == 2 {
+                target.set(None);
+                place();
+                save(None);
+            }
+        }
+    });
+    handle.add_controller(reset);
+    let drag = gtk4::GestureDrag::new();
+    let origin = Rc::new(Cell::new((0., 0.)));
+    let moved = Rc::new(Cell::new(false));
+    drag.connect_drag_begin(glib::clone!(
+        #[weak]
+        bar,
+        #[strong]
+        origin,
+        move |gesture, _, _| {
+            if let Some((x, y)) = gesture.current_event().and_then(|e| e.position()) {
+                origin.set((x - bar.margin_start() as f64, y - bar.margin_top() as f64));
+            }
+        }
+    ));
+    let save = sidebar.save_palette_position();
+    drag.connect_drag_end(glib::clone!(
+        #[weak]
+        bar,
+        #[strong]
+        moved,
+        #[strong]
+        target,
+        move |_, _, _| {
+            // The grip moves with the pointer, so the final widget-relative
+            // gesture offset may be zero even after a long drag.
+            if moved.replace(false) {
+                target.set(Some((bar.margin_start(), bar.margin_top())));
+                save(target.get());
+            }
+        }
+    ));
+    drag.connect_drag_update(move |gesture, dx, dy| {
+        if !moved.get() && dx.hypot(dy) < 3.0 {
+            return;
+        }
+        moved.set(true);
+        if let Some((x, y)) = gesture.current_event().and_then(|e| e.position()) {
+            let (dx, dy) = origin.get();
+            target.set(Some(((x - dx).round() as i32, (y - dy).round() as i32)));
+            place();
+        }
+    });
+    handle.add_controller(drag);
+}
+
 impl Parts {
     /// The header's shapes button.
     #[cfg(test)]
@@ -266,24 +550,13 @@ impl Parts {
                 adw::LengthUnit::Sp,
             ))
         };
-        let fold = |bp: &adw::Breakpoint| {
-            let header = self.header.clone();
-            bp.connect_apply(move |_| header.set_compact(true));
-            let header = self.header.clone();
-            bp.connect_unapply(move |_| header.set_compact(false));
-        };
-        let compact = narrower(COMPACT_BELOW);
-        fold(&compact);
-        // The last breakpoint that matches wins, so this one repeats the fold.
         let overlay = narrower(OVERLAY_BELOW);
-        fold(&overlay);
         overlay.add_setter(&self.split, "collapsed", Some(&true.to_value()));
-        let narrow_notes = narrower(1100.);
-        fold(&narrow_notes);
+        let narrow_notes = narrower(1450.);
         for bp in [&narrow_notes, &overlay] {
             bp.add_setter(&self.notes, "collapsed", Some(&true.to_value()));
         }
-        vec![compact, narrow_notes, overlay]
+        vec![narrow_notes, overlay]
     }
 
     pub fn toggle_sidebar(&self) {

@@ -21,6 +21,11 @@ pub struct UiState {
     pub notebook: Option<String>,
     pub section: Option<String>,
     pub sidebar_hidden: bool,
+    /// Width the user dragged the sidebar to, in logical pixels. None keeps
+    /// the default. Narrow windows may show it narrower.
+    pub sidebar_width: Option<u32>,
+    /// User-placed palette in logical canvas pixels. None follows the layout.
+    pub palette_position: Option<(i32, i32)>,
     /// Light or dark, or whatever the system says.
     pub appearance: Appearance,
     /// Mouse and finger draw instead of moving the page (the pen always draws).
@@ -168,6 +173,8 @@ impl Default for UiState {
             notebook: None,
             section: None,
             sidebar_hidden: false,
+            sidebar_width: None,
+            palette_position: None,
             appearance: Appearance::System,
             pointer_draw: false,
             closed_sections: Vec::new(),
@@ -264,6 +271,8 @@ mod tests {
             notebook: Some("fys230".into()),
             section: Some("lectures".into()),
             sidebar_hidden: true,
+            sidebar_width: Some(340),
+            palette_position: Some((245, 80)),
             appearance: Appearance::Dark,
             pointer_draw: true,
             closed_sections: vec!["fys230/exercises".into()],
@@ -303,6 +312,8 @@ mod tests {
         .unwrap();
         let state = load(&path);
         assert!(state.sidebar_hidden);
+        assert_eq!(state.palette_position, None);
+        assert_eq!(state.sidebar_width, None);
         assert_eq!(state.last_page, None);
         assert_eq!(state.appearance, Appearance::System);
         assert!(!state.pointer_draw);

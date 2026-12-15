@@ -16,7 +16,7 @@ use rnote_engine::store::StrokeKey;
 use rnote_engine::strokes::{BrushStroke, ShapeStroke, Stroke, TextStroke};
 use rnote_engine::Drawable;
 use serde_json::json;
-use slotmap::{SecondaryMap, SlotMap};
+use slotmap::SecondaryMap;
 use std::sync::Arc;
 
 /// Points used to approximate an ellipse outline.
@@ -392,8 +392,34 @@ impl InkEngine {
     /// Replace every stroke in the engine by `strokes`, plus an anchor at each
     /// of `boundaries` (undo history resets).
     pub fn import_strokes(&mut self, strokes: &[InkStroke], boundaries: &[f64]) -> Update {
+        self.load_ink(strokes, boundaries, None)
+    }
+
+    /// Configure the incoming camera before load_snapshot starts any jobs.
+    /// Otherwise it starts rendering this page through the previous page's view.
+    pub fn import_fitted(
+        &mut self,
+        strokes: &[InkStroke],
+        boundaries: &[f64],
+        content: f64,
+        width: f64,
+    ) -> Update {
+        self.load_ink(strokes, boundaries, Some(Self::fit_zoom(content, width)))
+    }
+
+    fn load_ink(&mut self, strokes: &[InkStroke], boundaries: &[f64], zoom: Option<f64>) -> Update {
+        let scale = self.inner.camera.scale_factor();
         let mut snap = self.inner.take_snapshot();
-        let mut comps: SlotMap<StrokeKey, Arc<Stroke>> = SlotMap::with_key();
+        if let Some(zoom) = zoom {
+            let _ = snap.camera.zoom_to(zoom);
+            snap.camera = snap
+                .camera
+                .with_offset(na::vector![-super::VIEW_GUTTER, -super::VIEW_GUTTER]);
+        }
+        // Keep slot generations across page switches. Late tasks from the
+        // previous page must never find a new stroke with the same key.
+        let comps = Arc::make_mut(&mut snap.stroke_components);
+        comps.clear();
         let mut chrono = SecondaryMap::new();
         self.timings.clear();
         let anchors = boundaries.iter().map(|y| InkStroke {
@@ -422,9 +448,11 @@ impl InkEngine {
         }
         self.has_ink_cache.set(None);
         snap.chrono_counter = u32::try_from(comps.len()).unwrap_or(u32::MAX);
-        snap.stroke_components = Arc::new(comps);
         snap.chrono_components = Arc::new(chrono);
-        self.inner.load_snapshot(snap).into()
+        let mut update: Update = self.inner.load_snapshot(snap).into();
+        // Rnote snapshots omit the display scale.
+        update.merge(self.set_scale_factor(scale));
+        update
     }
 }
 
@@ -473,6 +501,81 @@ mod tests {
                 [140.0, 130.0, 0.6],
                 [180.0, 125.0, 0.9],
             ],
+        }
+    }
+
+    #[test]
+    fn switching_pages_retires_render_keys_and_preserves_display_scale() {
+        let mut e = active();
+        e.set_scale_factor(2.);
+        let ink = [sample_stroke(InkTool::Pen)];
+        e.import_fitted(&ink, &[], 1600., 800.);
+        let first = e.inner.take_snapshot();
+        let old = first.stroke_components.keys().next().unwrap();
+        e.import_fitted(&ink, &[], 1000., 800.);
+        assert!(!e.inner.take_snapshot().stroke_components.contains_key(old));
+        assert_eq!(e.inner.camera.image_scale(), 1.6);
+        e.handle_task(super::super::EngineTask::Zoom(0.5));
+        assert_eq!(e.view().2, 0.8, "a previous page's delayed zoom is ignored");
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn delayed_ink_render_after_fit_and_pan() {
+        use gtk4::glib;
+        use rnote_engine::engine::EngineTask;
+        gtk4::init().unwrap();
+        let mut e = active();
+        let mut rx = e.take_task_receiver().unwrap();
+        let mut next_render = || {
+            glib::MainContext::default()
+                .block_on(glib::future_with_timeout(Duration::from_secs(5), async {
+                    loop {
+                        let task = rx.recv().await.unwrap();
+                        if matches!(task, EngineTask::UpdateStrokeWithImages { .. }) {
+                            break task;
+                        }
+                    }
+                }))
+                .expect("visible ink must have a render job")
+        };
+        let mut stroke = sample_stroke(InkTool::Pen);
+        stroke.width = 12.;
+        stroke.points = vec![[100., 100., 1.], [100., 3000., 1.]];
+        e.import_strokes(&[stroke], &[]);
+        let old_scale = next_render();
+        e.fit_width(1600., 800.);
+        e.handle_task(old_scale);
+        let before_pan = next_render();
+        assert!(matches!(
+            before_pan,
+            EngineTask::UpdateStrokeWithImages {
+                image_scale: 0.5,
+                ..
+            }
+        ));
+        e.pan_by(0., -750.);
+        e.handle_task(before_pan);
+        e.handle_task(next_render());
+
+        // Read actual pixels. A placeholder has only 13% opacity and a
+        // clipped render would leave the lower sample transparent.
+        let snapshot = gtk4::Snapshot::new();
+        e.draw(&snapshot, 800., 600.).unwrap();
+        use gtk4::prelude::SnapshotExt;
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        snapshot
+            .to_node()
+            .unwrap()
+            .draw(&cairo::Context::new(&surface).unwrap());
+        let (ox, _, zoom) = e.view();
+        let x = (100. * zoom - ox).round() as usize;
+        let data = surface.data().unwrap();
+        for y in [50, 300, 550] {
+            let i = (800 * y + x) * 4;
+            let argb = u32::from_ne_bytes(data[i..i + 4].try_into().unwrap());
+            assert!(argb >> 24 > 200, "expected solid ink at {x}, {y}: {argb:x}");
         }
     }
 

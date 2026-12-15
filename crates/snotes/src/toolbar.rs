@@ -15,7 +15,8 @@ use gtk4::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-const DEFAULT_WIDTH: f64 = 2.0;
+const WIDTHS: [f64; 4] = [1.5, 3., 5., 10.];
+
 /// Colour presets. White is for dark paper, black for white paper and slides.
 pub(crate) const PRESETS: [(&str, Rgba); 6] = [
     ("white", Rgba(1.0, 1.0, 1.0, 1.0)),
@@ -30,6 +31,7 @@ const BLACK: usize = 1;
 
 pub struct Header {
     pub bar: adw::HeaderBar,
+    pub palette: gtk4::Box,
     /// Shows and hides the sidebar; the window binds it to the split view.
     pub sidebar_toggle: gtk4::ToggleButton,
     /// The shapes button (reached by the screenshot test).
@@ -120,11 +122,13 @@ pub fn build(canvas: &Canvas, dark: bool, initial: Initial, changes: Changes) ->
     let pens = Pens::new(canvas, dark, initial.pens, changes.pens.clone());
     let (tool_row, _shapes) = tools(canvas, &pens);
     centre.append(&tool_row);
+    centre.add_css_class("ink-dock");
+    centre.set_halign(gtk4::Align::Center);
+    centre.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
     centre.append(&pens.inline_presets);
     centre.append(&pens.inline_dots);
     centre.append(&pens.compact);
     centre.append(&pens.width_button);
-    bar.set_title_widget(Some(&centre));
 
     let (menu, export_section) = menu(&bar, canvas, &initial, &changes);
     bar.pack_end(&menu);
@@ -157,6 +161,7 @@ pub fn build(canvas: &Canvas, dark: bool, initial: Initial, changes: Changes) ->
     pens.compact.set_visible(false);
     Header {
         bar,
+        palette: centre,
         sidebar_toggle,
         #[cfg(test)]
         shapes: _shapes,
@@ -387,7 +392,7 @@ type ShowTool = Box<dyn Fn(Tool)>;
 
 /// The current pen (tool, colour, width), the four saved pens, the custom
 /// colour, and every widget that shows them. Choosing anything goes through
-/// here, so the tool pill, the dots, the preset marks and the width slider
+/// here, so the tool pill, the dots, the preset marks and the width choices
 /// cannot disagree. The widgets come in two sets (in the bar, and folded into
 /// the compact button's popover).
 struct Pens {
@@ -401,7 +406,6 @@ struct Pens {
     custom: Cell<Option<Rgba>>,
     dark: Cell<bool>,
     changed: Rc<dyn Fn(PenPrefs)>,
-    syncing: Cell<bool>,
     /// Shows a tool as chosen in the tool pill (set by `tools`).
     show_tool: RefCell<Option<ShowTool>>,
 
@@ -418,8 +422,8 @@ struct Pens {
     preset_areas: Vec<(usize, gtk4::DrawingArea)>,
     custom_areas: Vec<gtk4::DrawingArea>,
     current_dot: gtk4::DrawingArea,
-    width_dot: gtk4::DrawingArea,
-    scale: gtk4::Scale,
+    width_label: gtk4::Label,
+    sizes: Vec<gtk4::Button>,
 }
 
 impl Pens {
@@ -491,40 +495,67 @@ impl Pens {
         popover.set_child(Some(&folded));
         compact.set_popover(Some(&popover));
 
-        // Width: a dot as thick as the pen, opening a slider.
+        // Keep the current width visible even when the popover closes.
         let width_button = gtk4::MenuButton::new();
         width_button.add_css_class("flat");
         width_button.set_tooltip_text(Some("Pen width"));
-        let width_dot = gtk4::DrawingArea::new();
-        width_dot.set_content_width(24);
-        width_dot.set_content_height(24);
-        width_button.set_child(Some(&width_dot));
-        let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.5, 20.0, 0.5);
-        scale.set_value(DEFAULT_WIDTH);
-        scale.set_width_request(220);
-        scale.set_draw_value(true);
-        scale.set_value_pos(gtk4::PositionType::Right);
+        let width_label = gtk4::Label::new(None);
+        width_label.add_css_class("numeric");
+        width_label.set_width_chars(5);
+        width_button.set_child(Some(&width_label));
+        let choices = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let mut sizes = Vec::new();
+        for width in WIDTHS {
+            let button = gtk4::Button::new();
+            button.add_css_class("width-choice");
+            button.set_size_request(62, 62);
+            let name = format!("Pen width {width}");
+            button.update_property(&[gtk4::accessible::Property::Label(&name)]);
+            let face = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+            face.set_valign(gtk4::Align::Center);
+            let sample = gtk4::DrawingArea::new();
+            sample.set_content_height(20);
+            sample.set_content_width(40);
+            sample.set_draw_func(move |area, cr, w, h| {
+                let c = area.color();
+                cr.set_source_rgba(
+                    c.red().into(),
+                    c.green().into(),
+                    c.blue().into(),
+                    c.alpha().into(),
+                );
+                cr.set_line_cap(gtk4::cairo::LineCap::Round);
+                cr.set_line_width(width);
+                let y = f64::from(h) / 2.;
+                cr.move_to(7., y);
+                cr.line_to(f64::from(w) - 7., y);
+                let _ = cr.stroke();
+            });
+            face.append(&sample);
+            face.append(&gtk4::Label::new(Some(&width.to_string())));
+            button.set_child(Some(&face));
+            choices.append(&button);
+            sizes.push(button);
+        }
         let width_pop = gtk4::Popover::new();
-        width_pop.set_child(Some(&scale));
+        width_pop.set_child(Some(&choices));
         width_button.set_popover(Some(&width_pop));
 
         let mut areas: Vec<gtk4::DrawingArea> =
             preset_areas.iter().map(|(_, a)| a.clone()).collect();
         areas.extend(custom_areas.iter().cloned());
         areas.push(current_dot.clone());
-        areas.push(width_dot.clone());
 
         let pens = Rc::new(Self {
             canvas: canvas.clone(),
             tool: Cell::new(Tool::Pen),
             colour: Cell::new(PRESETS[start].1),
-            width: Cell::new(DEFAULT_WIDTH),
+            width: Cell::new(WIDTHS[0]),
             selected: Cell::new(None),
             slots: RefCell::new(prefs.presets),
             custom: Cell::new(prefs.custom.map(rgba)),
             dark: Cell::new(dark),
             changed,
-            syncing: Cell::new(false),
             show_tool: RefCell::new(None),
             inline_presets,
             inline_dots,
@@ -537,8 +568,8 @@ impl Pens {
             preset_areas,
             custom_areas,
             current_dot,
-            width_dot,
-            scale,
+            width_label,
+            sizes,
         });
         pens.wire();
         pens.refresh();
@@ -569,38 +600,18 @@ impl Pens {
                 dot(area, cr, w, h, 10.5, c, 1.0);
             }
         });
-        let weak = Rc::downgrade(self);
-        self.width_dot.set_draw_func(move |area, cr, w, h| {
-            if let Some(p) = weak.upgrade() {
-                let c = area.color();
-                let r = (1.2 + p.width.get() * 0.45).min(9.5);
-                cr.set_source_rgba(
-                    f64::from(c.red()),
-                    f64::from(c.green()),
-                    f64::from(c.blue()),
-                    f64::from(c.alpha()),
-                );
-                cr.arc(
-                    f64::from(w) / 2.0,
-                    f64::from(h) / 2.0,
-                    r,
-                    0.0,
-                    2.0 * std::f64::consts::PI,
-                );
-                let _ = cr.fill();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.scale.connect_value_changed(move |s| {
-            if let Some(p) = weak.upgrade() {
-                if p.syncing.get() {
-                    return;
+        for (button, width) in self.sizes.iter().zip(WIDTHS) {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(p) = weak.upgrade() {
+                    if p.width.replace(width) != width {
+                        p.selected.set(None);
+                        p.refresh();
+                    }
+                    p.width_button.popdown();
                 }
-                p.width.set(s.value());
-                p.selected.set(None);
-                p.refresh();
-            }
-        });
+            });
+        }
 
         // Colour dots. The compact popover closes after a choice.
         for (n, (i, button)) in self.swatches.iter().enumerate() {
@@ -696,9 +707,16 @@ impl Pens {
 
     /// Bring every widget and the canvas in line with the state.
     fn refresh(&self) {
-        self.syncing.set(true);
-        self.scale.set_value(self.width.get());
-        self.syncing.set(false);
+        self.width_label.set_text(&self.width.get().to_string());
+        for (button, width) in self.sizes.iter().zip(WIDTHS) {
+            let active = self.width.get() == width;
+            if active {
+                button.add_css_class("current-width");
+            } else {
+                button.remove_css_class("current-width");
+            }
+            button.update_state(&[gtk4::accessible::State::Selected(Some(active))]);
+        }
         let chosen = self.swatch_of();
         for (i, button) in &self.swatches {
             if Some(*i) == chosen {
@@ -884,11 +902,22 @@ impl Pens {
             let _ = cr.fill_preserve();
             outline(cr);
         } else {
-            let r = (2.0 + preset.width * 1.6).min(10.5);
-            cr.arc(cx, cy, r, 0.0, 2.0 * std::f64::consts::PI);
+            // Show a stroke sample so presets read differently from swatches.
+            cr.move_to(cx - 10., cy + 4.);
+            cr.curve_to(cx - 3., cy - 12., cx + 3., cy + 12., cx + 10., cy - 4.);
+            cr.set_line_cap(gtk4::cairo::LineCap::Round);
+            let width = (preset.width * 1.5).clamp(1.5, 9.);
+            cr.set_source_rgba(
+                ink.red().into(),
+                ink.green().into(),
+                ink.blue().into(),
+                0.35,
+            );
+            cr.set_line_width(width + 1.);
+            let _ = cr.stroke_preserve();
             set_source(cr, colour, 1.0);
-            let _ = cr.fill_preserve();
-            outline(cr);
+            cr.set_line_width(width);
+            let _ = cr.stroke();
         }
     }
 
@@ -1342,4 +1371,35 @@ fn choose_export(button: &impl IsA<gtk4::Widget>, canvas: Canvas, paper: Paper) 
             canvas.export_pdf(path, paper);
         }
     });
+}
+
+#[test]
+#[ignore = "requires a GTK display"]
+fn pen_width_choices_keep_saved_pens() {
+    gtk4::init().unwrap();
+    let pens = Pens::new(
+        &Canvas::new(),
+        true,
+        PenPrefs {
+            presets: state::default_presets(),
+            custom: None,
+        },
+        Rc::new(|_| {}),
+    );
+    assert_eq!(pens.width_label.text(), "1.5");
+    for (button, width) in pens.sizes.iter().zip(WIDTHS) {
+        button.emit_clicked();
+        assert_eq!(pens.width.get(), width);
+        assert!(button.has_css_class("current-width"));
+        assert_eq!(
+            pens.sizes
+                .iter()
+                .filter(|b| b.has_css_class("current-width"))
+                .count(),
+            1
+        );
+    }
+    pens.apply_preset(2);
+    assert_eq!(pens.width.get(), 4.);
+    assert!(pens.sizes.iter().all(|b| !b.has_css_class("current-width")));
 }

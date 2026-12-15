@@ -173,12 +173,9 @@ impl Sidebar {
         top.add_css_class("snotes-sidebar-top");
 
         let search = gtk4::SearchEntry::new();
-        search.set_placeholder_text(Some("Search notes                  Ctrl K"));
-        top.append(&search);
-        let books = label("Notebooks");
-        books.add_css_class("nav-caption");
-        top.append(&books);
+        search.set_placeholder_text(Some("Search notes   Ctrl K"));
         top.append(&switcher);
+        top.append(&search);
 
         let trash_button = gtk4::ToggleButton::new();
         trash_button.set_child(Some(
@@ -257,6 +254,32 @@ impl Sidebar {
     }
 
     /// Whether the sidebar was hidden when the app last ran here.
+    pub fn palette_position(&self) -> Option<(i32, i32)> {
+        self.inner.state.borrow().palette_position
+    }
+
+    pub fn save_palette_position(&self) -> impl Fn(Option<(i32, i32)>) + use<> {
+        let inner = Rc::downgrade(&self.inner);
+        move |position| {
+            if let Some(inner) = inner.upgrade() {
+                inner.state.borrow_mut().palette_position = position;
+                Sidebar { inner }.save_state();
+            }
+        }
+    }
+
+    /// The sidebar width the user chose by dragging, if any.
+    pub fn width(&self) -> Option<u32> {
+        self.inner.state.borrow().sidebar_width
+    }
+
+    pub fn set_width(&self, width: Option<u32>) {
+        if self.inner.state.borrow().sidebar_width != width {
+            self.inner.state.borrow_mut().sidebar_width = width;
+            self.save_state();
+        }
+    }
+
     pub fn hidden(&self) -> bool {
         self.inner.state.borrow().sidebar_hidden
     }
@@ -1021,9 +1044,17 @@ mod operations {
             Some(&first_row),
             "an unchanged library keeps its row widgets"
         );
-        // General (made with the notebook), Lectures and Exercises, each with
-        // a "New page" row, then "New section".
+        // General (made with the notebook), Lectures and Exercises, then
+        // "New section". New page lives on each section header's "+".
         let kinds = sidebar.inner.rows.borrow().clone();
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| matches!(k, rows::RowKind::Other))
+                .count(),
+            1,
+            "no separate New page rows, only New section"
+        );
         assert_eq!(
             kinds
                 .iter()

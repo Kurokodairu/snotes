@@ -119,7 +119,6 @@ list.snotes-nav { background: none; padding: 0 6px 8px 6px; }
 .snotes-nav row.page-row:selected:hover {
   background: alpha(@accent_bg_color, 0.22); color: inherit;
 }
-.snotes-nav row.new-page-row { min-height: 34px; padding-left: 22px; }
 .snotes-nav row.new-section-row { margin-top: 10px; padding-left: 0; }
 .snotes-nav row.note-row { padding-left: 10px; }
 
@@ -172,71 +171,97 @@ button.nb-swatch.selected {
 }
 .snotes-selbar button { min-width: 40px; min-height: 40px; }
 
-/* Workspace surfaces. Keep the canvas and the exported paper in sync. */
-/* No fractional font scale here: at 0.92rem GTK's GPU renderers cut off the
-   tops of some glyphs ("Exercise 01"). */
+/* Navigation and paper share a quiet frame. The ink palette sits on a
+   separate surface in either dock position. */
+.snotes, .snotes .workspace, .snotes .snotes-header {
+  background: #edf0f5; color: #232935;
+}
+.snotes .snotes-header { box-shadow: none; border: none; padding: 2px 6px; }
+.snotes .snotes-sidebar, .snotes .notes-panel { background: #f8f9fc; color: #232935; }
 .snotes .paper-frame {
-  border: 1px solid alpha(currentColor,0.18);
-  border-radius: 11px;
-  margin: 0 9px 9px 0;
+  border: 1px solid alpha(currentColor,0.14);
+  border-radius: 8px; margin: 4px 9px 6px;
 }
-.snotes .snotes-sidebar-top { padding: 12px 10px 0 10px; }
-.snotes .snotes-sidebar-foot { border-top: 1px solid alpha(currentColor,0.16); }
-.snotes .nav-caption { font-size: 0.9em; opacity: 0.72; margin: 6px 0 0 6px; }
-.snotes .snotes-nav { padding: 0 8px 8px; }
-.snotes .snotes-nav row { min-height: 32px; border-radius: 7px; padding: 0 3px 0 6px; }
-.snotes .snotes-nav row.page-row { padding: 2px 2px 2px 18px; min-height: 36px; }
-.snotes .snotes-nav row.section-row { margin-top: 5px; }
-.snotes .snotes-nav row.section-row .section-name { font-weight: 500; }
-.snotes .snotes-nav row.new-page-row { padding-left: 13px; }
-.snotes .snotes-nav row.new-section-row { margin-top: 4px; }
-.snotes .nb-dot { min-width: 10px; min-height: 10px; border-radius: 3px; }
-.snotes .nb-switcher > button { padding: 2px 6px; border-radius: 7px; }
-.snotes .snotes-sidebar searchentry { min-height: 32px; border-radius: 7px; }
-.snotes .page-icon { color: @accent_color; -gtk-icon-size: 14px; }
-.snotes .snotes-header { box-shadow: none; border: none; }
-.snotes .tab-strip { padding: 0 10px 0 7px; }
-.snotes .tab-strip button { min-height: 32px; min-width: 32px; padding: 0 6px; font-weight: normal; }
-.snotes .tab-strip .close-tab { min-width: 23px; min-height: 24px; padding: 0; opacity: 0.65; -gtk-icon-size: 12px; }
-.snotes .page-tab { padding: 0 4px; border-radius: 9px 9px 0 0; }
-.snotes .page-tab.current { background: alpha(currentColor,0.08); }
-.snotes .tab-icon { opacity: 0.75; -gtk-icon-size: 14px; }
-.snotes .snotes-tools, .snotes .snotes-presets { border-radius: 10px; padding: 2px; }
-.snotes .snotes-tools button.tool, .snotes .snotes-tools menubutton.tool > button {
-  border-radius: 8px; min-width: 40px; min-height: 38px;
+.snotes .ink-dock, .snotes .snotes-status, .snotes .snotes-zoom, .snotes .snotes-selbar {
+  border-radius: 10px; background: white; color: #252c39;
+  box-shadow: 0 0 0 1px alpha(black,0.09), 0 2px 5px alpha(black,0.08);
 }
-.snotes .snotes-status, .snotes .snotes-zoom { border-radius: 10px; margin: 12px; }
+.snotes .ink-dock { padding: 4px 6px; margin: 6px 0 8px; }
+.ink-dock separator { margin: 6px 0; background: alpha(currentColor,0.16); }
+.ink-dock button.flat { padding: 0; min-width: 36px; }
+.snotes .snotes-tools, .snotes .snotes-presets { background: none; padding: 0; }
+.snotes .snotes-tools button.tool, .snotes .snotes-tools menubutton.tool > button,
+.snotes .snotes-presets button.preset { border-radius: 7px; min-height: 42px; }
+.snotes .snotes-tools button.tool.active, .snotes .snotes-tools menubutton.tool.active > button,
+.snotes .snotes-presets button.preset.selected, .snotes .snotes-nav row.page-row:selected {
+  background: #dce8ff; color: #184ea5; box-shadow: inset 0 -2px #3977db;
+}
+.snotes .snotes-nav row.page-row:selected { box-shadow: inset 3px 0 #3977db; }
+.snotes .snotes-zoom, .snotes .snotes-status { margin: 12px; }
 .snotes .snotes-status { padding: 5px 10px; }
-
-.midnight, .midnight .snotes-sidebar, .midnight .snotes-header, .midnight .tab-strip,
-.midnight splitview > sidebar, .midnight splitview > content {
-  background: #141318; color: #eeedf6; box-shadow: none;
+.snotes .snotes-sidebar-top { padding: 10px 12px 4px; }
+.snotes .snotes-sidebar-foot { border-top: 1px solid alpha(currentColor,0.12); }
+.snotes .snotes-nav { padding: 0 8px 8px; }
+.snotes .snotes-nav row { min-height: 34px; border-radius: 6px; padding: 0 3px 0 6px; }
+.snotes .snotes-nav row.page-row { padding-left: 18px; min-height: 36px; }
+.snotes .section-arrow, .snotes .row-count { opacity: 0.7; }
+.snotes .row-count { background: alpha(currentColor,0.08); padding: 1px 6px; border-radius: 5px; }
+.snotes .nb-switcher > button { padding: 3px 6px; border-radius: 7px; }
+.snotes .snotes-sidebar searchentry, .snotes .notes-panel entry {
+  min-height: 34px; border-radius: 7px; background: alpha(currentColor,0.06);
+  box-shadow: inset 0 0 0 1px alpha(currentColor,0.10);
 }
-.midnight .paper-frame { background: #1c1b20; border-color: #494650; }
-.midnight .page-tab.current { background: #1c1b20; }
-.midnight .snotes-sidebar searchentry { background: #36343b; box-shadow: none; color: #f7f4ff; }
-.midnight .snotes-sidebar searchentry > text > placeholder,
-.midnight .snotes-nav .dim-label, .midnight .nav-caption { opacity: 1; color: #aaa6b8; }
-.midnight .page-icon { color: #a4d1ff; }
-.midnight .snotes-nav row.page-row:selected,
-.midnight .snotes-nav row.page-row:selected:hover,
-.midnight .snotes-tools button.tool.active,
-.midnight .snotes-tools menubutton.tool.active > button {
-  background: #494357; color: #fcfaff;
-}
-.midnight .snotes-tools button.tool.active,
-.midnight .snotes-tools menubutton.tool.active > button { color: #dfd0ff; }
-.midnight .snotes-presets button.preset.selected { background: #494357; box-shadow: inset 0 0 0 1px #cbb6fc; }
-.midnight .snotes-status, .midnight .snotes-zoom, .midnight .snotes-selbar {
-  background: #242229; color: #e5dff4;
-  box-shadow: 0 0 0 1px #494650, 0 3px 9px alpha(black,0.20);
-}
-.midnight .snotes-tools, .midnight .snotes-presets { background: #211f25; }
-.midnight .snotes-sidebar-foot { border-color: #494650; }
+.snotes .page-icon, .snotes .tab-icon { color: #4570ac; -gtk-icon-size: 15px; }
+.snotes .tab-icon { -gtk-icon-size: 13px; opacity: 0.8; }
+.snotes .tab-strip button { min-height: 34px; min-width: 32px; padding: 0 6px; font-weight: normal; }
+.snotes .tab-strip .close-tab { min-width: 24px; min-height: 24px; padding: 0; opacity: 0; -gtk-icon-size: 12px; }
+.snotes .page-tab:hover .close-tab, .snotes .page-tab.current .close-tab,
+.snotes .page-tab .close-tab:focus-visible { opacity: 0.8; }
+.snotes .page-tab { padding: 0 4px; border-radius: 6px; }
+.snotes .page-tab.current { background: white; box-shadow: inset 0 -2px #3977db; }
 .notes-panel { padding: 10px 14px 14px; }
-.notes-panel .user-message { padding: 10px; border-radius: 9px; background: alpha(@accent_bg_color,0.15); }
-.notes-panel .citation { padding: 7px; font-weight: normal; }
-.midnight .notes-panel { background: #141318; }
-.midnight .notes-panel entry { background: #36343b; border-radius: 7px; }
-.midnight .notes-panel .citation { color: #b9dafe; background: #242229; }
-.midnight .notes-panel .citation:hover { background: #494357; }
+.notes-panel .user-message { padding: 10px; border-radius: 7px; background: alpha(@accent_bg_color,0.12); }
+.notes-panel .citation { padding: 7px; font-weight: normal; border-radius: 6px; }
+
+.drag-handle { font-size: 20px; opacity: 0.65; }
+.snotes .ink-dock { margin: 0; }
+.midnight, .midnight .snotes-header, .midnight .snotes-sidebar,
+.midnight .notes-panel, .midnight .paper-frame, .midnight splitview > content {
+  background: black; color: #eee;
+}
+.midnight .paper-frame { margin: 0; border-radius: 0; border-color: #191919; }
+.midnight .snotes-header { border-bottom: 1px solid #191919; }
+.midnight .sidebar-handle { background: black; }
+.midnight .notes-panel { border-left: 1px solid #202020; }
+.midnight .snotes-sidebar searchentry, .midnight .notes-panel entry {
+  background: black; box-shadow: inset 0 0 0 1px #282828;
+}
+.midnight .ink-dock, .midnight .snotes-status, .midnight .snotes-zoom,
+.midnight .snotes-selbar {
+  background: #080808; color: #eee;
+  box-shadow: 0 0 0 1px #383838, 0 5px 16px alpha(black,0.55);
+}
+.midnight .page-tab.current { background: #101010; box-shadow: inset 0 -2px #eee; }
+.midnight .page-icon, .midnight .tab-icon, .midnight .notes-panel .citation { color: #bbb; }
+.midnight .snotes-tools button.tool.active, .midnight .snotes-tools menubutton.tool.active > button,
+.midnight .tab-strip button:checked, .midnight .notes-panel .suggested-action {
+  background: #eee; color: black; border-radius: 7px; box-shadow: none;
+}
+.midnight .snotes-presets button.preset.selected { background: black; box-shadow: inset 0 0 0 1px white; }
+.midnight .snotes-nav row.page-row:selected { background: #151515; color: white; box-shadow: inset 2px 0 white; }
+.midnight .snotes-nav .row-count { background: none; }
+.midnight .notes-panel .user-message { background: #151515; }
+.midnight button.swatch.selected { box-shadow: 0 0 0 2px black, 0 0 0 3px white; }
+.snotes .section-add > button {
+  min-width: 34px; min-height: 34px; padding: 0; border-radius: 6px;
+}
+
+/* Sidebar resize handle: a hairline that thickens under the pointer or
+   while focused. The whole 16 px strip takes mouse, touch and pen. */
+.sidebar-handle { min-width: 16px; background: transparent; box-shadow: inset -1px 0 alpha(currentColor, 0.10); }
+.sidebar-handle:hover { box-shadow: inset -3px 0 alpha(@accent_color, 0.55); }
+.sidebar-handle:focus-visible { box-shadow: inset -3px 0 @accent_color; outline: none; }
+.sidebar-thumb { min-width: 4px; min-height: 44px; border-radius: 2px; background: alpha(currentColor,0.28); }
+.sidebar-handle:hover .sidebar-thumb { background: alpha(currentColor,0.75); }
+button.width-choice { padding: 6px; border-radius: 8px; }
+button.width-choice.current-width { box-shadow: inset 0 0 0 2px currentColor; }

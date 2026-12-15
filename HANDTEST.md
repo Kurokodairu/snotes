@@ -15,9 +15,9 @@ to try it on a copy of your notes).
    down the list. Folders keep their names; the order survives a restart.
 4. Section row: right-click, long-press or ⋯, then Rename. Use "+ New section"
    at the end of the list.
-5. "+ New page" under a section, then Import PDF: the page appears in that
+5. the + on a section header, then Import PDF: the page appears in that
    section, titled after the file, and opens.
-6. "+ New page" then Blank exercise page: same, as a free page.
+6. the section + then Blank exercise page: same, as a free page.
 7. Page menu, then Rename, while that page is open. The list updates; write
    something and wait for "Saved": the title stays.
 8. Page menu, then Move to… another section, while open. It reopens there.
@@ -51,17 +51,22 @@ to try it on a copy of your notes).
 
 ## Look and layout (new UI)
 
-- [ ] Header at full width (1200 px or more, sidebar open): sidebar toggle, tools, six colour dots, width, undo, redo and the main menu all show without clipping.
+- [ ] At 1200 px with the sidebar open, check the navigation bar and the full pen palette. Drag the dotted handle across the page with the pen, then resize the window and open Ask notes. Check the palette stays reachable. The active tool, colour and width should stay selected.
+- [ ] Restart after moving the palette. Check it returns to the same spot. Double-click its grip, then resize the window. On wide canvases it should sit at the upper right and on smaller ones above the zoom controls.
+- [ ] Open three pages. Check the tab tooltips show the notebook and section. Middle-click an inactive tab to close it, then close the active tab and reopen its page to check the last stroke was saved.
 - [ ] Narrow window (about 600 px): the colour dots fold into one button, the sidebar becomes an overlay, nothing scrolls sideways.
 - [ ] Every tool (pen, highlighter, eraser, lasso, image) and the shapes popover (line, arrow, rectangle, ellipse, axes, axes (one quadrant), 3D axes, grid): tap and use each with the pen and with a finger. None is hard to hit; the shapes icon shows the last shape picked.
-- [ ] Width button opens a slider; the pen width changes.
-- [ ] Row ⋯ menus and "+ New page" stay open until you choose something or click away; they do not close by themselves.
+- [ ] Tap the width number and choose 1.5, 3, 5 and 10 in turn. Check the popover closes on tap, the size updates, and the pen colour stays the same.
+- [ ] Row ⋯ menus and the section + menu stay open until you choose something or click away; they do not close by themselves.
 - [ ] Long-press a row with the pen, then with a finger: the row menu opens.
 - [ ] Drag a row to reorder it. Drag a page onto another section: it moves there.
 - [ ] The three dialogs (Rename, Move to…, notebook Change colour…) look right and are readable in light and in dark.
 - [ ] Dark mode: paper is dark, the chip, zoom pill and sidebar are readable. White is the selected colour at start. White ink on paper is visible; switch to black by hand over a white slide.
 - [ ] Open both dark-mode exports in a PDF viewer. "Export PDF (white paper)…": white ink on paper is black, ink over a slide is unchanged, coloured ink is unchanged. "Export PDF (as shown)…": dark paper, ink as written. In the light scheme there is one "Export PDF…".
 - [ ] The highlighter is see-through: text under it stays readable.
+- [ ] Scroll a deck with two fingers on the trackpad. Check that small motions move the page smoothly and that the mouse wheel still scrolls normally.
+- [ ] With touch drawing off, drag the row grip with a finger. Lift to resize, then undo once. Drag away from the grip to pan and pinch to zoom.
+- [ ] Drag the sidebar edge and restart to check the saved width. Double-click the edge to reset it.
 - [ ] Mouse: left-drag pans the page. The pen draws. Pinch zoom still works.
 - [ ] Main menu "Draw with mouse and touch" on: the mouse draws, one finger draws, pinch still zooms. Off: the mouse and one finger pan. The switch survives a restart.
 - [ ] Image tool never draws: the pen does nothing outside an image, the mouse pans, images still select and move.
@@ -77,12 +82,12 @@ to try it on a copy of your notes).
 
 ## Pen presets, custom colour, squared paper
 
-- [ ] Tap each of the four presets (three pens, yellow highlighter): the tool pill, the colour dots and the width dot all change to match, and the preset is marked. Write a stroke with each.
+- [ ] Tap each of the four presets (three pens, yellow highlighter): the tool pill, the colour dots and the width number all change to match, and the preset is marked. Write a stroke with each.
 - [ ] After a preset, change the colour, the width or the tool by hand: the preset mark goes away. Pick the same tool again: it stays.
 - [ ] Long press a preset with the pen, then with a finger (and right-click with the mouse): a small menu opens. "Save current pen here" stores the current pen (change colour and width first); "Reset" restores the default. The tap that ends the long press must not also select the preset.
 - [ ] Quit and restart: the saved presets and the custom colour are still there. Switch between light and dark: the default pens (no saved colour) flip between black and white.
-- [ ] Custom colour: tap the rainbow swatch, pick a colour; it becomes the pen colour and fills the swatch. Tap it again: same colour. Long press it: the dialog reopens. Do all of this in the wide header and in the folded form (window narrower than 1280 px: one button opens presets above the dots).
-- [ ] Is the unfolded header clipped anywhere between 1280 px and 1400 px wide with the sidebar open?
+- [ ] Custom colour: tap the rainbow swatch, pick a colour; it becomes the pen colour and fills the swatch. Tap it again: same colour. Long press it: the dialog reopens. Do all of this in the wide palette and in the folded form (canvas narrower than 910 px: one button opens presets above the dots).
+- [ ] Is the unfolded palette clipped anywhere at canvas widths from 910 to 1400 px with the sidebar open?
 - [ ] Menu, Paper, Squared: both page kinds show thin squares in light and in dark. They are quiet enough to write over, stay put while you pan and zoom, are not left of the page edge, and are covered by slides and pasted images. Zoom far out: lines thin out instead of turning into grey. Plain turns them off; the choice survives a restart.
 - [ ] Export a squared page to PDF: no squares in the file (view setting only).
 

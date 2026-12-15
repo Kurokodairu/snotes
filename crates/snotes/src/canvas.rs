@@ -87,13 +87,13 @@ impl PaperLook {
         if dark {
             let (r, g, b) = crate::export::DARK_PAPER;
             Self {
-                surround: gdk::RGBA::new(0.075, 0.075, 0.085, 1.0),
+                surround: gdk::RGBA::new(0.0, 0.0, 0.0, 1.0),
                 paper: gdk::RGBA::new(r as f32, g as f32, b as f32, 1.0),
-                hint: gdk::RGBA::new(0.62, 0.62, 0.68, 1.0),
+                hint: gdk::RGBA::new(0.62, 0.62, 0.62, 1.0),
                 edge: gdk::RGBA::new(1.0, 1.0, 1.0, 0.16),
                 line: gdk::RGBA::new(1.0, 1.0, 1.0, 0.10),
                 placeholder: gdk::RGBA::new(0.20, 0.20, 0.22, 1.0),
-                squares: gdk::RGBA::new(0.62, 0.70, 0.90, 0.10),
+                squares: gdk::RGBA::new(1.0, 1.0, 1.0, 0.065),
             }
         } else {
             Self {
@@ -210,6 +210,10 @@ impl Canvas {
     /// Called with a short message about what is happening to the page.
     pub fn set_status_handler(&self, handler: impl Fn(&str) + 'static) {
         *self.imp().status.borrow_mut() = Some(Box::new(handler));
+    }
+
+    pub fn set_resize_handler(&self, handler: impl Fn() + 'static) {
+        *self.imp().resized.borrow_mut() = Some(std::rc::Rc::new(handler));
     }
 
     fn status(&self, message: &str) {
@@ -495,9 +499,12 @@ impl Canvas {
         let imp = self.imp();
         let update = {
             let mut engine = imp.engine.borrow_mut();
-            let mut update = engine.import_strokes(&strokes, &session.boundaries());
-            update.merge(self.fit_update(&mut engine, session.fit_width()));
-            update
+            engine.import_fitted(
+                &strokes,
+                &session.boundaries(),
+                session.fit_width(),
+                f64::from(self.width()),
+            )
         };
         imp.slides.borrow_mut().clear();
         imp.slide_requested.borrow_mut().clear();
@@ -891,6 +898,7 @@ mod imp {
         /// Samples of the pen stroke being drawn, for the log's per-stroke line.
         pub(super) stroke_stats: RefCell<crate::pen_stats::StrokeStats>,
         /// Last cumulative drag offset / pinch scale, to turn them into deltas.
+        pub(super) touch_grip: Cell<bool>,
         pub(super) drag_last: Cell<(f64, f64)>,
         pub(super) zoom_last: Cell<f64>,
         pub(super) session: RefCell<Option<Session>>,
@@ -935,6 +943,7 @@ mod imp {
         /// The idle timer of the page waiting to be transcribed.
         pub(super) transcribe_timer: RefCell<Option<(glib::SourceId, PathBuf)>>,
         pub(super) transcribe_queue: RefCell<crate::transcript::RunQueue>,
+        pub(super) resized: RefCell<Option<std::rc::Rc<dyn Fn()>>>,
         pub(super) status: RefCell<Option<StatusHandler>>,
         /// Dark paper (the dark colour scheme). Ink is drawn as stored.
         pub(super) dark: Cell<bool>,
@@ -1004,9 +1013,14 @@ mod imp {
             drag.connect_drag_update(glib::clone!(
                 #[weak]
                 obj,
-                move |_, x, y| {
-                    let (lx, ly) = obj.imp().drag_last.replace((x, y));
-                    if !obj.imp().pointer_draw.get() {
+                move |drag, x, y| {
+                    let imp = obj.imp();
+                    let (lx, ly) = imp.drag_last.replace((x, y));
+                    if imp.touch_grip.get() {
+                        if let Some((sx, sy)) = drag.start_point() {
+                            imp.row_drag_event(PenState::Down, PenState::Down, sx + x, sy + y);
+                        }
+                    } else if !imp.pointer_draw.get() {
                         obj.pan_by(x - lx, y - ly);
                     }
                 }
@@ -1014,7 +1028,26 @@ mod imp {
             drag.connect_drag_begin(glib::clone!(
                 #[weak]
                 obj,
-                move |_, _, _| obj.imp().drag_last.set((0.0, 0.0))
+                move |_, x, y| {
+                    let imp = obj.imp();
+                    imp.drag_last.set((0.0, 0.0));
+                    imp.begin_touch_grip(x, y);
+                }
+            ));
+            drag.connect_drag_end(glib::clone!(
+                #[weak]
+                obj,
+                move |drag, _, dy| {
+                    let released = drag
+                        .current_event()
+                        .is_some_and(|e| e.event_type() == gdk::EventType::TouchEnd);
+                    obj.imp().end_touch_grip(released.then_some(dy));
+                }
+            ));
+            drag.connect_cancel(glib::clone!(
+                #[weak]
+                obj,
+                move |_, _| obj.imp().end_touch_grip(None)
             ));
             obj.add_controller(drag);
 
@@ -1027,6 +1060,13 @@ mod imp {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |controller, dx, dy| {
+                    // Surface deltas already measure logical pixels. Only a
+                    // discrete wheel notch needs conversion to pixels.
+                    let pixels = match controller.unit() {
+                        gdk::ScrollUnit::Surface => 1.0,
+                        _ => 40.0,
+                    };
+                    let (dx, dy) = (dx * pixels, dy * pixels);
                     let ctrl = controller
                         .current_event_state()
                         .contains(gdk::ModifierType::CONTROL_MASK);
@@ -1035,9 +1075,9 @@ mod imp {
                             f64::from(obj.width()) / 2.0,
                             f64::from(obj.height()) / 2.0,
                         ));
-                        obj.zoom_by((-dy * 0.1).exp(), px, py);
+                        obj.zoom_by((-dy / 400.0).exp(), px, py);
                     } else {
-                        obj.pan_by(-dx * 40.0, -dy * 40.0);
+                        obj.pan_by(-dx, -dy);
                     }
                     glib::Propagation::Stop
                 }
@@ -1048,7 +1088,10 @@ mod imp {
             zoom.connect_begin(glib::clone!(
                 #[weak]
                 obj,
-                move |_, _| obj.imp().zoom_last.set(1.0)
+                move |_, _| {
+                    obj.imp().end_touch_grip(None);
+                    obj.imp().zoom_last.set(1.0);
+                }
             ));
             zoom.connect_scale_changed(glib::clone!(
                 #[weak]
@@ -1073,6 +1116,9 @@ mod imp {
             drop(engine);
             obj.apply(update);
             obj.apply(update2);
+            if let Some(place) = self.resized.borrow().clone() {
+                glib::idle_add_local_once(move || place());
+            }
             // The selection's bar is placed against the canvas's edges: have
             // it placed again, once this allocation is over.
             if self.selection_shown.get().is_some() {
@@ -1415,7 +1461,7 @@ mod imp {
                 self.last_pointer.set(Some((sample.x, sample.y)));
             }
             // A press on a row's grip resizes the row instead of drawing.
-            if !self.move_mode.get() {
+            if !self.move_mode.get() && !self.touch_grip.get() {
                 if let Some((sample, _)) = samples.last() {
                     if self.row_drag_event(was, state, sample.x, sample.y) {
                         self.pen_state.set(state);

@@ -34,7 +34,7 @@ pub enum Paper {
 }
 
 /// The dark paper colour, shared with the canvas.
-pub const DARK_PAPER: (f64, f64, f64) = (0.110, 0.106, 0.125);
+pub const DARK_PAPER: (f64, f64, f64) = (0.0, 0.0, 0.0);
 
 /// Ink for printing on white paper. Opaque near-white and light grey strokes
 /// get their lightness inverted (white becomes black) unless the centre of

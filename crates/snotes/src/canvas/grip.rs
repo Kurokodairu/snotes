@@ -1,4 +1,4 @@
-//! Manual row resizing on deck pages: a grip on each row's bottom edge. Pen
+//! Manual row resizing on deck pages: a grip on each row's bottom edge. Pen, finger
 //! or mouse press on it, drag, and let go; rows below shift once, as one
 //! undo step, through the same vertical-space path as automatic growth.
 
@@ -10,10 +10,10 @@ use gtk4::{gdk, graphene, gsk};
 use std::time::Instant;
 
 /// The grip as drawn, in widget pixels.
-const GRIP_W: f64 = 36.0;
+const GRIP_W: f64 = 46.0;
 const GRIP_H: f64 = 6.0;
 /// How far from the grip's centre a press still catches it, in pixels.
-const HIT_X: f64 = 26.0;
+const HIT_X: f64 = 30.0;
 const HIT_Y: f64 = 14.0;
 
 /// A grip being dragged.
@@ -71,7 +71,7 @@ impl imp::Canvas {
     }
 
     /// The row whose grip is under widget point (x, y).
-    fn grip_at(&self, x: f64, y: f64) -> Option<usize> {
+    fn grip_at(&self, x: f64, y: f64, hit_y: f64) -> Option<usize> {
         let session = self.session.borrow();
         let session = session.as_ref().filter(|s| s.rows_resizable())?;
         let (ox, oy, zoom) = self.engine.borrow().view();
@@ -82,7 +82,33 @@ impl imp::Canvas {
         let layout = &session.layout;
         layout
             .visible(oy / zoom, (oy + h) / zoom)
-            .find(|&i| (y - (layout.bottom(i) * zoom - oy)).abs() <= HIT_Y)
+            .find(|&i| (y - (layout.bottom(i) * zoom - oy)).abs() <= hit_y)
+    }
+
+    // With touch drawing on, pointer events already drive the grip.
+    // In navigation mode use the one-finger gesture instead.
+    pub(super) fn begin_touch_grip(&self, x: f64, y: f64) {
+        if self.pointer_draw.get()
+            || self.row_drag.get().is_some()
+            || self.pen_state.get() == PenState::Down
+        {
+            return;
+        }
+        if self.start_grip(x, y, 22.) {
+            self.touch_grip.set(true);
+        }
+    }
+
+    pub(super) fn end_touch_grip(&self, delta: Option<f64>) {
+        if !self.touch_grip.replace(false) {
+            return;
+        }
+        if let (Some(dy), Some(drag)) = (delta, self.row_drag.get()) {
+            self.row_drag_event(PenState::Down, PenState::Up, 0., drag.start_y + dy);
+        } else {
+            self.row_drag.set(None);
+            self.obj().queue_draw();
+        }
     }
 
     /// Feed one pointer event to the grips. Returns whether it was theirs:
@@ -106,7 +132,11 @@ impl imp::Canvas {
         if state != PenState::Down || was == PenState::Down {
             return false;
         }
-        let Some(row) = self.grip_at(x, y) else {
+        self.start_grip(x, y, HIT_Y)
+    }
+
+    fn start_grip(&self, x: f64, y: f64, hit_y: f64) -> bool {
+        let Some(row) = self.grip_at(x, y, hit_y) else {
             return false;
         };
         let lowest = {
@@ -229,6 +259,20 @@ mod tests {
         canvas.undo();
         let (_, _, _, extra) = geometry();
         assert_eq!(extra, 0.0, "one undo restores the row");
+
+        // Touch navigation can resize without enabling touch drawing.
+        imp.begin_touch_grip(gx - 200., gy);
+        assert!(!imp.touch_grip.get());
+        imp.begin_touch_grip(gx, gy);
+        assert!(imp.touch_grip.get());
+        imp.end_touch_grip(None);
+        assert!(imp.row_drag.get().is_none());
+        assert_eq!(geometry().3, 0.);
+        imp.begin_touch_grip(gx, gy);
+        imp.end_touch_grip(Some(100. * zoom));
+        assert!((geometry().3 - 100.).abs() < 0.01);
+        canvas.undo();
+        assert_eq!(geometry().3, 0.);
 
         // A short drag, or one dragged back, changes nothing.
         assert!(imp.row_drag_event(up, down, gx, gy));
